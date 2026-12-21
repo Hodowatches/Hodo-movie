@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI Movie Studio Khmer</title>
+  <link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+  <header class="top">
+    <button class="menu-btn ghost" id="menuBtn" aria-label="Menu">☰</button>
+    <div class="brand">AI MOVIE STUDIO <span>KHMER</span></div>
+    <span class="badge">v1.0</span>
+    <div class="spacer"></div>
+    <select id="langSel" aria-label="Language">
+      <option value="en">English</option>
+      <option value="km">ខ្មែរ</option>
+    </select>
+    <button id="settingsBtn" data-i18n="settings">Settings</button>
+  </header>
+  <div class="app">
+    <aside class="side" id="side"></aside>
+    <main id="main"></main>
+  </div>
+  <div class="jobs" id="jobs"></div>
+  <script src="js/i18n.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>

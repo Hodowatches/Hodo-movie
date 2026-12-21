@@ -1,0 +1,12 @@
+services:
+  aimovie:
+    build: .
+    ports: ["8000:8000"]
+    env_file: .env          # put GEMINI_API_KEY, APP_TOKEN, etc. here (never commit it)
+    environment:
+      HOST: 0.0.0.0
+    volumes:
+      - aimovie-data:/data   # projects, uploads, renders, secrets.env
+    restart: unless-stopped
+volumes:
+  aimovie-data:
