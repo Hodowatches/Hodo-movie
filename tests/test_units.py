@@ -1,4 +1,5 @@
 import json
+import re
 import time
 import wave
 from pathlib import Path
@@ -226,3 +227,22 @@ def test_azure_tts_mocked(tmp_path, monkeypatch):
     assert 'rate="+15%"' in seen[0]
     # cached on second call
     assert tts.synthesize("សួស្តី <ok>", "sreymom-bright", tmp_path / "out", provider="azure", rate=10)["cached"]
+
+
+def test_video_cutter_is_served_and_can_read_ranges():
+    from fastapi.testclient import TestClient
+
+    from backend.app import storage
+    from backend.app.main import app
+
+    c = TestClient(app)
+    assert c.get("/").headers["cache-control"] == "no-cache"
+    page = c.get("/cutter/index.html").text
+    for name in re.findall(r'(?:src|href)="([\w.-]+\.(?:js|css))"', page):
+        assert c.get(f"/cutter/{name}").status_code == 200, name
+    assert c.get("/cutter/licenses/ffmpeg-LGPL-2.1.txt").status_code == 200
+    pid = c.post("/api/projects", json={"name": "x"}).json()["id"]
+    (storage.exports_dir(pid) / "a.mp4").write_bytes(bytes(range(100)))
+    r = c.get(f"/api/projects/{pid}/media/exports/a.mp4", headers={"Range": "bytes=10-19"})
+    assert r.status_code == 206 and r.content == bytes(range(10, 20))
+    assert r.headers["content-range"] == "bytes 10-19/100"

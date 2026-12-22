@@ -528,7 +528,8 @@ def export_delete(pid: str, name: str):
 # ------------------------------------------------------------------ frontend
 @app.get("/")
 def index():
-    return FileResponse(settings.frontend_dir / "index.html")
+    # always revalidated, so the browser picks up new ?v= asset links after an update
+    return FileResponse(settings.frontend_dir / "index.html", headers={"Cache-Control": "no-cache"})
 
 
 app.mount("/", StaticFiles(directory=str(settings.frontend_dir)), name="static")
