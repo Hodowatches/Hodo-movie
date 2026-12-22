@@ -1,4 +1,4 @@
-# AI Movie Studio Khmer — v1.0
+# AI Movie Studio Khmer — v1.1
 
 Automatic Khmer movie dubbing and Khmer movie recaps, with a FastAPI backend, an FFmpeg pipeline,
 local speech recognition (SenseVoice / Whisper via sherpa-onnx), Gemini translation and storytelling,
@@ -20,6 +20,11 @@ grounded Khmer narration script with an opening hook in one of six styles (actio
 drama, revenge, historical/fantasy) → script validation (blocks that cite no real scene are dropped) →
 review and edit in the Recap editor (text, order, scenes) → narrator TTS → automatic clip selection
 → assembled recap MP4 with ducked original audio, subtitles, logo, intro and outro.
+
+**Video Cutter** (Khmer interface, no project needed): trim by hand, split a long movie into parts, or insert a short
+video such as an ad at chosen times, then export a real MP4. The work happens in the browser. H.264 movies are copied
+without re-encoding; only the short video and a few seconds around each insertion are converted. The cutter can also open
+a project's uploaded MP4 or its exported MP4 directly.
 
 ## 2. Architecture
 
@@ -68,10 +73,11 @@ Data lives in `data/` (or `DATA_DIR`): `projects/<id>/source.*`, `work/` (interm
 | Jobs: pause/resume (continues where it stopped), cancel, recovery after restart | Tested |
 | Chunked resumable upload, path traversal block, secrets never returned, APP_TOKEN auth | Tested |
 | Web UI (create, upload, ASR, SRT import, voices, mix, render, timeline, recap editor, export, settings, Khmer UI, mobile) | Driven in headless Chrome |
+| Video Cutter inside the studio: trim, split, insert and export, from disk and from a project | Driven in headless Chromium on Linux with a stand-in for the save dialog; every movie frame and the sound of the exports compared with the source. Not tested on Windows |
 | Docker image, Windows installer | Written, not executed (no Docker daemon or Windows machine in the build environment) |
 | GPU (CUDA/NVENC) | Code paths present; untested (no GPU) |
 
-Run the tests: `pip install -r requirements-dev.txt && pytest -q` (34 tests; add `EDGE_TTS_TEST=1` to include the live Edge-TTS check).
+Run the tests: `pip install -r requirements-dev.txt && pytest -q` (35 tests; add `EDGE_TTS_TEST=1` to include the live Edge-TTS check).
 
 ## 4. Installation
 
@@ -124,6 +130,10 @@ is configured.
 5. **Export**: MP4, MP3/WAV (mix and voice only), SRT (Khmer and original), TXT (narration script or
    Khmer dialogue), JSON (transcript and full project).
 
+6. **Video Cutter** (left menu): choose a movie from the computer, or press **Cut / insert video** next to a project's
+   movie or exported MP4. Use Chrome or Edge on a computer. Keep the studio's browser tab open until an export finishes;
+   moving between projects is fine.
+
 ## 7. Known limitations (v1.0)
 
 - Vocal separation removes most but not all of the original dialogue; loud shouting or singing can leak
@@ -136,3 +146,16 @@ is configured.
   key is set) automatically. Whisper small on CPU runs at about 3–5× real time; use `medium`/`large-v3` or
   Groq for the best accuracy on difficult audio.
 - Speaker identification quality depends on audio. Overlapping speech is flagged, not separated.
+- Video Cutter: opens standard MP4/MOV only (no MKV, no fragmented MP4) and not Dolby AC-3/E-AC-3 sound. Movies that are
+  not 8-bit H.264 are fully re-encoded when a video is inserted, which is slow. Its own labels are always in Khmer.
+  Choosing a save folder needs `127.0.0.1`/`localhost` or HTTPS.
+
+## 8. Video Cutter source
+
+`frontend/cutter/` is a page of its own, shown in a frame: `mp4.js` (parser and lossless cutter), `insert.js` (Insert Video
+engine), `app.js` (interface), `aac-worker.js` (AAC encoder), `studio.js` (opens project files; studio only).
+`node scripts/build_cutter.js out.html` builds the standalone single-file version from the same source.
+Browser tests are in `tests/cutter/` (Node, Playwright, NumPy and FFmpeg).
+
+`aac-worker.js` is [@mediabunny/aac-encoder](https://github.com/Vanilagy/mediabunny) 1.66.8 (MPL-2.0), which contains
+FFmpeg's libavcodec (LGPL-2.1+). The licences are in `frontend/cutter/licenses/`.

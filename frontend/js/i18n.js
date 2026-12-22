@@ -1,6 +1,8 @@
 // UI strings in English and Khmer.
 window.I18N = {
   en: {
+    cutter: "Video Cutter", cutter_open: "Cut / insert video", cutter_busy: "The Video Cutter is still working. Wait for it to finish or cancel it first.",
+    cutter_hint: "Trim, split into parts, or insert a short video. Works without a project.",
     projects: "Projects", new_project: "New project", series: "Series (character memory)", new_series: "New series",
     settings: "Settings", name: "Name", mode: "Mode", dub: "AI Movie Dubbing", recap: "AI Movie Recap", create: "Create",
     cancel: "Cancel", save: "Save", saved: "Saved", close: "Close", delete: "Delete", none: "None",
@@ -38,6 +40,8 @@ window.I18N = {
     fit_ok: "fits", fit_tempo: "sped up", fit_extended: "uses pause", fit_overflow: "too long",
   },
   km: {
+    cutter: "កាត់វីដេអូ", cutter_open: "កាត់ / បញ្ចូលវីដេអូ", cutter_busy: "កម្មវិធីកាត់វីដេអូកំពុងដំណើរការ។ សូមរង់ចាំឱ្យចប់ ឬបោះបង់វាជាមុនសិន។",
+    cutter_hint: "កាត់ បែងចែកជាភាគ ឬបញ្ចូលវីដេអូខ្លី។ មិនបាច់បង្កើតគម្រោង។",
     projects: "គម្រោង", new_project: "គម្រោងថ្មី", series: "រឿងភាគ (ការចងចាំតួអង្គ)", new_series: "រឿងភាគថ្មី",
     settings: "ការកំណត់", name: "ឈ្មោះ", mode: "របៀប", dub: "បញ្ចូលសំឡេងរឿង AI", recap: "សង្ខេបរឿង AI", create: "បង្កើត",
     cancel: "បោះបង់", save: "រក្សាទុក", saved: "បានរក្សាទុក", close: "បិទ", delete: "លុប", none: "គ្មាន",
