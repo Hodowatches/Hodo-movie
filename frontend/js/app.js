@@ -2,7 +2,7 @@
 "use strict";
 
 const S = { system: null, projects: [], series: [], cur: null, curSeries: null, tab: "overview", jobs: [], exports: [],
-  dirty: {}, video: null, lastJobState: {}, onlyIssues: false, pps: 40, selBlock: null };
+  dirty: {}, video: null, lastJobState: {}, onlyIssues: false, pps: 40, selBlock: null, view: "project" };
 window.LANG = localStorage.getItem("aim_lang") || "en";
 
 // ------------------------------------------------------------------ helpers
@@ -80,6 +80,7 @@ async function refreshLists() {
   [S.projects, S.series] = await Promise.all([api("GET", "/api/projects"), api("GET", "/api/series")]);
 }
 async function openProject(id) {
+  S.view = "project";
   S.cur = await api("GET", `/api/projects/${id}`);
   S.dirty = {};
   localStorage.setItem("aim_project", id);
@@ -116,14 +117,41 @@ function playRange(a, b) { S.video.currentTime = a; stopAt = b; S.video.play(); 
 
 function renderAll() { renderSide(); renderMain(); }
 
+// ------------------------------------------------------------------ video cutter
+// The cutter is its own page in a frame. It is created once and only hidden afterwards, so an export
+// keeps running while the user works on a project.
+let cutterReady = null;
+function loadCutter() {
+  return (cutterReady ||= new Promise((resolve) => {
+    const frame = h("iframe", { title: t("cutter"), allow: "fullscreen; screen-wake-lock", src: "cutter/index.html?v=1.2" });
+    frame.addEventListener("load", () => resolve(frame.contentWindow), { once: true });
+    $("#cutter").append(frame);
+  }));
+}
+function openCutter() {
+  S.view = "cutter";
+  if (S.video) S.video.pause();
+  $("#side").classList.remove("open");
+  renderAll();
+  return loadCutter();
+}
+async function openInCutter(url, name) {
+  const cutter = await openCutter();
+  try { if (!(await cutter.openStudioFile(url, name))) toast(t("cutter_busy"), true); }
+  catch (e) { toast(e.message, true); }
+}
+const cutterButton = (url, name) => h("button", { class: "small", text: "✂ " + t("cutter_open"), onclick: () => openInCutter(url, name) });
+
 // ------------------------------------------------------------------ sidebar
 function renderSide() {
   const side = $("#side"); side.replaceChildren();
   side.append(h("button", { class: "primary", style: "width:100%", onclick: newProjectDialog, text: "+ " + t("new_project") }));
+  side.append(h("div", { class: "pitem tool" + (S.view === "cutter" ? " active" : ""), role: "button", tabindex: 0, onclick: openCutter, onkeydown: (e) => { if (e.key === "Enter") openCutter(); } },
+    h("div", { class: "name", text: "✂ " + t("cutter") }), h("div", { class: "muted", style: "font-size:12px", text: t("cutter_hint") })));
   side.append(h("h3", { text: t("projects") }));
   const list = h("div", { class: "plist" });
   for (const p of S.projects) {
-    list.append(h("div", { class: "pitem" + (pid() === p.id ? " active" : ""), onclick: () => openProject(p.id) },
+    list.append(h("div", { class: "pitem" + (S.view === "project" && pid() === p.id ? " active" : ""), onclick: () => openProject(p.id) },
       h("div", { class: "name", text: p.name }),
       h("div", { class: "row", style: "gap:6px;margin-top:3px" },
         h("span", { class: "badge " + p.mode, text: p.mode === "dub" ? t("dub") : t("recap") }),
@@ -166,6 +194,9 @@ function modal(...kids) {
 // ------------------------------------------------------------------ main / tabs
 function renderMain() {
   const main = $("#main"); main.replaceChildren();
+  main.classList.toggle("hidden", S.view === "cutter");
+  $("#cutter").classList.toggle("hidden", S.view !== "cutter");
+  if (S.view === "cutter") return;
   if (!S.cur) { main.append(h("div", { class: "card" }, h("h2", { text: "AI Movie Studio Khmer" }), h("p", { class: "muted", text: t("choose_project") }), h("p", { class: "note", text: t("rights") }))); return; }
   const p = S.cur;
   const tabs = p.mode === "dub" ? ["overview", "dialogue", "characters", "timeline", "export"] : ["overview", "recap", "dialogue", "characters", "export"];
@@ -205,6 +236,7 @@ function renderOverview(main) {
       "Audio", p.source.has_audio ? `${p.source.acodec} ${p.source.sample_rate} Hz × ${p.source.channels}` : "—",
       "Language", p.detected_lang || "—", "ASR", p.asr_engine_used || "—"));
   }
+  if (p.source && /\.(mp4|m4v|mov)$/i.test(p.source.name)) vcard.append(h("div", { class: "row", style: "margin-top:10px" }, cutterButton(`/api/projects/${pid()}/media/source`, p.source.name)));
   vcard.append(uploadBox());
   left.append(vcard);
 
@@ -614,6 +646,7 @@ function renderExport(main) {
     files.append(h("div", { class: "row", style: "padding:6px 0;border-top:1px solid var(--line)" },
       h("span", { style: "flex:1;overflow-wrap:anywhere", text: f.name }), h("span", { class: "muted", text: bytes(f.size) }),
       /\.(mp4|mp3|wav)$/.test(f.name) ? h("button", { class: "small ghost", text: "▶", onclick: () => { preview.src = mediaUrl("exports", f.name); preview.classList.remove("hidden"); preview.play(); } }) : null,
+      /\.mp4$/.test(f.name) ? cutterButton(mediaUrl("exports", f.name), `${p.name}_${f.name}`) : null,
       h("a", { href: mediaUrl("exports", f.name), download: f.name }, h("button", { class: "small", text: t("download") })),
       h("button", { class: "small ghost danger", text: "✕", onclick: async () => { await api("DELETE", `/api/projects/${pid()}/exports/${encodeURIComponent(f.name)}`); S.exports = await api("GET", `/api/projects/${pid()}/exports`); renderMain(); } })));
   }

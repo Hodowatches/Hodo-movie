@@ -39,7 +39,7 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="AI Movie Studio Khmer", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="AI Movie Studio Khmer", version="1.2.0", lifespan=lifespan)
 
 
 @app.middleware("http")
@@ -74,7 +74,7 @@ async def bad_value(_req, exc: ValueError):
 # ------------------------------------------------------------------ system
 @app.get("/api/health")
 def health():
-    return {"ok": True, "version": app.version}
+    return {"ok": True, "app": "ai-movie-studio-khmer", "version": app.version}
 
 
 @app.post("/api/login")
@@ -528,7 +528,8 @@ def export_delete(pid: str, name: str):
 # ------------------------------------------------------------------ frontend
 @app.get("/")
 def index():
-    return FileResponse(settings.frontend_dir / "index.html")
+    # always revalidated, so the browser picks up new ?v= asset links after an update
+    return FileResponse(settings.frontend_dir / "index.html", headers={"Cache-Control": "no-cache"})
 
 
 app.mount("/", StaticFiles(directory=str(settings.frontend_dir)), name="static")
