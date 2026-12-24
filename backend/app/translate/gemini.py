@@ -37,7 +37,7 @@ def configured() -> bool:
 def model_name(vision: bool = False) -> str:
     if vision and settings.get("GEMINI_VISION_MODEL"):
         return settings.get("GEMINI_VISION_MODEL")
-    return settings.get("GEMINI_MODEL", "gemini-2.5-flash")
+    return settings.get("GEMINI_MODEL", "gemini-4-hydrogen")
 
 
 _THINK = re.compile(r"<(think|thought)>.*?</\1>", re.S | re.I)

@@ -246,3 +246,21 @@ def test_video_cutter_is_served_and_can_read_ranges():
     r = c.get(f"/api/projects/{pid}/media/exports/a.mp4", headers={"Range": "bytes=10-19"})
     assert r.status_code == 206 and r.content == bytes(range(10, 20))
     assert r.headers["content-range"] == "bytes 10-19/100"
+
+
+def test_write_json_same_file_from_many_threads(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from backend.app.util import read_json, write_json
+
+    f = tmp_path / "job.json"
+    write_json(f, {"n": -1})
+
+    def work(n):
+        for _ in range(20):
+            write_json(f, {"n": n, "pad": "x" * 5000})
+            assert "n" in read_json(f)
+
+    with ThreadPoolExecutor(8) as ex:
+        list(ex.map(work, range(8)))
+    assert [p.name for p in tmp_path.iterdir()] == ["job.json"]

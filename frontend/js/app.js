@@ -123,7 +123,7 @@ function renderAll() { renderSide(); renderMain(); }
 let cutterReady = null;
 function loadCutter() {
   return (cutterReady ||= new Promise((resolve) => {
-    const frame = h("iframe", { title: t("cutter"), allow: "fullscreen; screen-wake-lock", src: "cutter/index.html?v=1.1" });
+    const frame = h("iframe", { title: t("cutter"), allow: "fullscreen; screen-wake-lock", src: "cutter/index.html?v=1.2" });
     frame.addEventListener("load", () => resolve(frame.contentWindow), { once: true });
     $("#cutter").append(frame);
   }));

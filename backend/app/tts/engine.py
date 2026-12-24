@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import threading
 import wave
 from pathlib import Path
 
@@ -27,6 +28,10 @@ from ..util import PermanentError, RetryableError, retry, sha1
 from ..video.media import ff, run
 
 SR = 48000
+
+# One lock per output file: identical lines voiced in parallel must not share a temp file (Windows refuses it).
+_file_locks: dict[str, threading.Lock] = {}
+_file_locks_guard = threading.Lock()
 
 VOICES = [
     {"id": "km-KH-PisethNeural", "name": "Piseth", "gender": "male", "base": "km-KH-PisethNeural", "pitch": 0},
@@ -97,7 +102,7 @@ def _edge(text: str, voice: str, rate: str, volume: str, pitch: str, out_mp3: Pa
     try:
         asyncio.run(go())
     except edge_tts.exceptions.NoAudioReceived as e:
-        raise PermanentError(f"Edge-TTS returned no audio for this text: {e}") from e
+        raise RetryableError(f"Edge-TTS returned no audio: {e}") from e  # usually a brief service dropout
     except Exception as e:  # network / websocket problems are retryable
         raise RetryableError(f"Edge-TTS: {type(e).__name__}: {e}") from e
     if not out_mp3.exists() or out_mp3.stat().st_size < 200:
@@ -173,6 +178,15 @@ def synthesize(text: str, voice_id: str, out_dir: Path, *, provider: str = "", r
     h = sha1(provider, text, v["base"], rate_total, volume, pitch_total)
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / f"{h}.wav"
+    with _file_locks_guard:
+        lock = _file_locks.setdefault(str(out), threading.Lock())
+    with lock:
+        return _synthesize_file(text, v, provider, rate_total, volume, pitch_total, h, out, should_stop)
+
+
+def _synthesize_file(text: str, v: dict, provider: str, rate_total: float, volume: float, pitch_total: float, h: str,
+                     out: Path, should_stop) -> dict:
+    out_dir = out.parent
     if out.exists() and out.stat().st_size > 100:
         return {"file": out.name, "duration": round(wav_duration(out), 3), "hash": h, "provider": provider, "cached": True}
     if provider == "edge":

@@ -7,6 +7,7 @@ sent to the browser; the API only reports whether a key is configured.
 from __future__ import annotations
 
 import os
+import re
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -38,7 +39,12 @@ def _read_env_file(path: Path) -> dict[str, str]:
         if not line or line.startswith("#") or "=" not in line:
             continue
         k, v = line.split("=", 1)
-        out[k.strip()] = v.strip().strip('"').strip("'")
+        v = v.strip()
+        if v[:1] in ('"', "'") and v[:1] in v[1:]:
+            v = v[1 : v.index(v[0], 1)]  # quoted value: keep everything inside the quotes
+        else:
+            v = re.split(r"\s+#", v, maxsplit=1)[0].strip()  # drop an inline "  # comment"
+        out[k.strip()] = v
     return out
 
 
@@ -115,7 +121,7 @@ class Settings:
             "keys": {k: bool(self.get(k)) for k in SECRET_KEYS},
             "values": {k: self.get(k) for k in PUBLIC_KEYS},
             "defaults": {
-                "GEMINI_MODEL": "gemini-2.5-flash",
+                "GEMINI_MODEL": "gemini-4-hydrogen",
                 "ASR_ENGINE": "sensevoice",
                 "TTS_PROVIDER": "edge",
                 "MAX_CONCURRENT_JOBS": "2",

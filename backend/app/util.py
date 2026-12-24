@@ -37,14 +37,25 @@ def check_id(value: str) -> str:
 
 
 def write_json(path: Path, data: Any) -> None:
-    """Atomic JSON write: write to .part then rename (survives interruption)."""
+    """Atomic JSON write: write to .part then rename (survives interruption).
+
+    Several threads may save the same file at once, so each write has its own .part file.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".part")
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex[:8]}.part")
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
         f.flush()
         os.fsync(f.fileno())
-    os.replace(tmp, path)
+    for attempt in range(20):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:  # Windows: another thread or the antivirus has the file open for a moment
+            if attempt == 19:
+                tmp.unlink(missing_ok=True)
+                raise
+            time.sleep(0.05)
 
 
 def read_json(path: Path, default: Any = None) -> Any:

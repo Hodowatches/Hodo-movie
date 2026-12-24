@@ -1,4 +1,4 @@
-# AI Movie Studio Khmer — v1.1
+# AI Movie Studio Khmer — v1.2
 
 Automatic Khmer movie dubbing and Khmer movie recaps, with a FastAPI backend, an FFmpeg pipeline,
 local speech recognition (SenseVoice / Whisper via sherpa-onnx), Gemini translation and storytelling,
@@ -74,10 +74,11 @@ Data lives in `data/` (or `DATA_DIR`): `projects/<id>/source.*`, `work/` (interm
 | Chunked resumable upload, path traversal block, secrets never returned, APP_TOKEN auth | Tested |
 | Web UI (create, upload, ASR, SRT import, voices, mix, render, timeline, recap editor, export, settings, Khmer UI, mobile) | Driven in headless Chrome |
 | Video Cutter inside the studio: trim, split, insert and export, from disk and from a project | Driven in headless Chromium on Linux with a stand-in for the save dialog; every movie frame and the sound of the exports compared with the source. Not tested on Windows |
-| Docker image, Windows installer | Written, not executed (no Docker daemon or Windows machine in the build environment) |
+| Windows one-click installer | `.github/workflows/windows-installer.yml` runs it on Windows Server 2022 and 2025 without Python, FFmpeg or the Visual C++ runtime, then runs the tests with what it installed. Message boxes and SmartScreen are not covered |
+| Docker image | Written, not executed (no Docker daemon in the build environment) |
 | GPU (CUDA/NVENC) | Code paths present; untested (no GPU) |
 
-Run the tests: `pip install -r requirements-dev.txt && pytest -q` (35 tests; add `EDGE_TTS_TEST=1` to include the live Edge-TTS check).
+Run the tests: `pip install -r requirements-dev.txt && pytest -q` (36 tests; add `EDGE_TTS_TEST=1` to include the live Edge-TTS check).
 
 ## 4. Installation
 
@@ -92,8 +93,15 @@ cp .env.example .env               # add keys here or later in Settings
 ./run.sh                           # http://127.0.0.1:8000
 ```
 
-### Windows (local)
-1. Install Python 3.10+ from python.org (tick "Add to PATH") and FFmpeg: `winget install Gyan.FFmpeg`.
+### Windows (one click, for people who are not developers)
+Build the package with `python scripts/build_windows_installer.py AI-Movie-Studio-Khmer.zip` and send the zip. The person
+extracts it and double-clicks **INSTALL**. It needs no administrator rights, Python or FFmpeg: it downloads its own copies
+(about 1.1 GB with the speech models, checked against fixed SHA-256 sums) into `C:\AI Movie Studio`, or onto the drive with the
+most space when C: has less than 20 GB free, and puts a shortcut on the Desktop. Running INSTALL again continues an interrupted
+install or updates the program; projects and keys in `data\` stay. Khmer steps are in `README-KHMER.txt` inside the zip.
+
+### Windows (from the source folder)
+1. Install Python 3.10+ from python.org and FFmpeg: `winget install Gyan.FFmpeg`.
 2. Double-click `install_windows.bat` (creates `.venv`, installs packages, downloads models).
 3. Double-click `run_windows.bat`; the browser opens at http://127.0.0.1:8000.
 

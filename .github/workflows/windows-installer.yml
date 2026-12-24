@@ -1,0 +1,94 @@
+name: Windows installer
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: ["claude/project-thread-85m1t6"]
+permissions:
+  contents: read
+jobs:
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      TARGET: C:\AI Movie Studio
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the package and unzip it into a folder with Khmer letters
+        shell: powershell
+        run: |
+          python scripts/build_windows_installer.py "$env:RUNNER_TEMP\studio.zip"
+          $khmer = -join [char[]](0x1780, 0x17B6, 0x178F, 0x17CB)
+          $dir = "C:\team $khmer"
+          Expand-Archive "$env:RUNNER_TEMP\studio.zip" $dir
+          "PACKAGE=$dir\AI-Movie-Studio-Khmer" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Make the machine like a new PC (no Python, FFmpeg or Visual C++ runtime)
+        shell: powershell
+        run: |
+          foreach ($n in "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "vcruntime140.dll", "vcruntime140_1.dll", "vcomp140.dll", "concrt140.dll") {
+            $f = "C:\Windows\System32\$n"
+            if (Test-Path $f) {
+              takeown /f $f | Out-Null; icacls $f /grant "Administrators:F" | Out-Null
+              try { Rename-Item $f "$n.off" -ErrorAction Stop; "hidden $n" } catch { "could not hide ${n}: $_" }
+            }
+          }
+      - name: Interrupted install stops, then a second run finishes
+        shell: powershell
+        run: |
+          $env:PATH = "C:\Windows\System32;C:\Windows;C:\Windows\System32\WindowsPowerShell\v1.0"
+          # a half-finished and a damaged download left over from a first try
+          New-Item -ItemType Directory -Force "$env:TARGET\download" | Out-Null
+          Set-Content "$env:TARGET\download\ffmpeg-7.1.1-essentials_build.zip.part" "damaged"
+          & "$env:SystemRoot\System32\curl.exe" -sfL -r 0-999999 -o "$env:TARGET\download\python.3.12.10.nupkg.part" https://api.nuget.org/v3-flatcontainer/python/3.12.10/python.3.12.10.nupkg
+          $t = Get-Date
+          cmd /c "`"$env:PACKAGE\INSTALL.bat`" -Quiet -InstallDir `"$env:TARGET`""
+          if ($LASTEXITCODE) { throw "install failed: $LASTEXITCODE" }
+          "Install took $([int]((Get-Date) - $t).TotalSeconds) s"
+          if (-not (Test-Path ([Environment]::GetFolderPath("Desktop") + "\AI Movie Studio.lnk"))) { throw "no desktop shortcut" }
+          "{0:N2} GB installed" -f ((Get-ChildItem $env:TARGET -Recurse -File | Measure-Object Length -Sum).Sum / 1GB)
+      - name: Start from the shortcut's target, twice, with port 8000 taken
+        shell: powershell
+        run: |
+          $env:PATH = "C:\Windows\System32;C:\Windows;C:\Windows\System32\WindowsPowerShell\v1.0"
+          $l = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Loopback, 8000); $l.Start()
+          Start-Process "$env:TARGET\start.bat" "--no-browser"
+          $h = $null
+          foreach ($i in 1..60) { try { $h = Invoke-RestMethod http://127.0.0.1:8001/api/health -TimeoutSec 3; break } catch { Start-Sleep 1 } }
+          if (-not $h.ok) { throw "studio did not start" }
+          $h | ConvertTo-Json
+          $s = Invoke-RestMethod http://127.0.0.1:8001/api/system
+          $s | Select-Object ffmpeg, encoder, models | ConvertTo-Json -Depth 5
+          if (-not ($s.models.silero_vad -and $s.models.sensevoice -and $s.models.speaker_embedding -and $s.models.whisper -eq "small" -and $s.models.separation.spleeter)) { throw "models missing" }
+          if ((Invoke-WebRequest http://127.0.0.1:8001/ -UseBasicParsing).Content -notmatch "v1\.2") { throw "wrong page" }
+          cmd /c "`"$env:TARGET\start.bat`" --no-browser" | Tee-Object -Variable again
+          if (-not ($again -match "already running")) { throw "second start did not find the first" }
+          # a reinstall while the studio is open must refuse and change nothing
+          cmd /c "`"$env:PACKAGE\INSTALL.bat`" -Quiet -InstallDir `"$env:TARGET`""
+          if ($LASTEXITCODE -ne 1) { throw "reinstall should have refused" }
+          Get-Process python | Where-Object Path -like "$env:TARGET*" | Stop-Process -Force
+          $l.Stop(); exit 0
+      - name: Update keeps projects
+        shell: powershell
+        run: |
+          $env:PATH = "C:\Windows\System32;C:\Windows;C:\Windows\System32\WindowsPowerShell\v1.0"
+          Start-Sleep 2
+          Set-Content "$env:TARGET\data\keep.txt" "mine"
+          Set-Content "$env:TARGET\app\old.txt" "old"
+          cmd /c "`"$env:PACKAGE\INSTALL.bat`" -Quiet"
+          if ($LASTEXITCODE) { throw "update failed" }
+          if (-not (Test-Path "$env:TARGET\data\keep.txt") -or (Test-Path "$env:TARGET\app\old.txt")) { throw "update is wrong" }
+      - name: Studio tests with the installed Python, FFmpeg and models
+        shell: powershell
+        run: |
+          & "$env:TARGET\python\python.exe" -m pip install -q --target "$env:RUNNER_TEMP\pytest" pytest
+          $env:PATH = "C:\Windows\System32;C:\Windows"
+          $env:PYTHONPATH = "$env:RUNNER_TEMP\pytest"; $env:PYTHONUTF8 = "1"
+          $env:FFMPEG = "$env:TARGET\ffmpeg\ffmpeg.exe"; $env:FFPROBE = "$env:TARGET\ffmpeg\ffprobe.exe"; $env:MODELS_DIR = "$env:TARGET\models"
+          & "$env:TARGET\python\python.exe" -m pytest -q --durations=8 -p no:cacheprovider
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:EDGE_TTS_TEST = "1"
+          & "$env:TARGET\python\python.exe" -m pytest -q -p no:cacheprovider tests/test_edge_network.py
