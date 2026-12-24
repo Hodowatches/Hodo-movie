@@ -415,24 +415,36 @@ function bitrateFor(v,a,full){const px=v.W*v.H*Math.min(60,Math.max(v.fps,a.fps)
 /* ───────────── a part for Facebook ───────────── */
 /* Converts one part completely: H.264 + AAC stereo, one picture size, a constant frame rate, upright, no edit tricks.
    Portrait and landscape movies become 1080×1920 / 1920×1080 or the same shape in a smaller size, never under 540 pixels. */
-function facebookSize(v){
+const LEVELS={facebook:{side:1080,sound:192000},medium:{side:720,sound:128000,density:.045,floor:.02,share:.8},small:{side:540,sound:96000,density:.04,floor:.025,share:.5}};
+function facebookSize(v,side){
   const turn=v.rot%180,w=turn?v.H:v.W*v.par,h=turn?v.W*v.par:v.H,tall=h>=w;let a=Math.min(w,h),b=Math.max(w,h);if(Math.abs(b/a/(16/9)-1)<.02)b=a*16/9;
-  let s=Math.min(1,1080/a,1920/b);if(a*s<540)s=Math.min(540/a,1920/b);const even=x=>Math.max(144,Math.round(x*s/2)*2);return tall?{W:even(a),H:even(b)}:{W:even(b),H:even(a)}}
-async function planPart(m,r){
+  let s=Math.min(1,side/a,side*16/9/b);if(a*s<540)s=Math.min(540/a,1920/b);const even=x=>Math.max(144,Math.round(x*s/2)*2);return tall?{W:even(a),H:even(b)}:{W:even(b),H:even(a)}}
+/* Output size, frame rate and bit rates of one level. The smaller levels stay below the movie's own bit rate, so the file really shrinks. */
+function partShape(m,level='facebook'){
+  const src=videoInfo(m),t=src.t,L=LEVELS[level],usual=t.scale/t.dur.slice().sort()[t.n>>1];
+  const rate=RATES_FPS.filter(([a,b])=>a/b>23.9&&a/b<=60).reduce((x,y)=>Math.abs(Math.log(y[0]/y[1]/usual))<Math.abs(Math.log(x[0]/x[1]/usual))-1e-4?y:x),fps=rate[0]/rate[1];
+  const hdr=src.depth>8||src.matrix>=9,v={...src,...facebookSize(src,L.side),rot:0,par:1,sar:null,fps,...(hdr?{color:[1,1,1],matrix:1,range:0}:{})},px=v.W*v.H*fps;
+  return {v,rate,fps,sound:L.sound,bitrate:L.share?Math.max(px*L.floor,Math.min(px*L.density,src.bitrate*L.share)):Math.min(8e6,Math.max(px*.05,src.bitrate*(src.avc?1.3:2.2),6e5))}}
+/* Expected bytes for that many seconds; level 'copy' is the lossless cut. */
+function guessSize(m,seconds,level){const a=audioInfo(m);if(level==='copy')return (videoInfo(m).bitrate+(a?a.bitrate:0))/8*seconds;const p=partShape(m,level);return (p.bitrate+(a?p.sound:0))/8*seconds}
+async function planPart(m,r,level='facebook'){
   const src=videoInfo(m),ms=audioInfo(m),t=src.t;if([src,ms].some(i=>i&&i.count>1))fail('វីដេអូដើមមាន Edit list ស្មុគស្មាញ។ សូម Export វាឡើងវិញជា MP4 ធម្មតាជាមុនសិន។');
   await scan(m);if(!await canDecode('VideoDecoder',videoDecoderConfig(src)))fail(`Browser នេះមិនអាចអានវីដេអូដើម (${src.name}) បានទេ។ សូមសាក Google Chrome ឬ Microsoft Edge ជំនាន់ថ្មី។`);
-  const usual=t.scale/t.dur.slice().sort()[t.n>>1],rate=RATES_FPS.filter(([a,b])=>a/b>23.9&&a/b<=60).reduce((x,y)=>Math.abs(Math.log(y[0]/y[1]/usual))<Math.abs(Math.log(x[0]/x[1]/usual))-1e-4?y:x),fps=rate[0]/rate[1];
-  const hdr=src.depth>8||src.matrix>=9,v={...src,...facebookSize(src),rot:0,par:1,sar:null,fps,...(hdr?{color:[1,1,1],matrix:1,range:0}:{})};
+  const {v,rate,fps,bitrate,sound}=partShape(m,level);
   const from=r.a?r.start+src.delay:0,to=r.b===m.keys.length?Math.max(src.end,from+1/fps):r.end+src.delay,frames=Math.max(1,Math.round((to-from)*fps)),total=frames/fps;
-  const px=v.W*v.H*fps,encoder=await videoEncoderConfig(v.W,v.H,fps,Math.min(8e6,Math.max(px*.05,src.bitrate*(src.avc?1.3:2.2),6e5)));
+  const encoder=await videoEncoderConfig(v.W,v.H,fps,bitrate);
   if(!encoder)fail('Browser នេះមិនអាចបង្កើតវីដេអូ H.264 បានទេ។ សូមប្រើ Google Chrome ឬ Microsoft Edge ជំនាន់ថ្មីលើកុំព្យូទ័រ។');
   let audio=null,input=null;if(ms){if(!await canDecode('AudioDecoder',audioDecoderConfig(ms)))fail(`Browser នេះមិនអាចអានសំឡេងវីដេអូដើម (${ms.name}) បានទេ។ សូមបម្លែងសំឡេងជា AAC ជាមុនសិន។`);
-    input=(await probeAudio(ms)).rate;audio={mode:'full',rate:input===44100?44100:48000,channels:2,bitrate:192000}}
-  return {part:true,full:'part',m,src,v,ms,audio,input,a:{t:{n:0}},points:[],adLen:0,encoder,rate,frames,from,total,first:m.keys[r.a],last:r.b===m.keys.length?t.n:m.keys[r.b],size:(encoder.bitrate+(audio?192000:0))/8*total}}
+    input=(await probeAudio(ms)).rate;audio={mode:'full',rate:input===44100?44100:48000,channels:2,bitrate:sound}}
+  return {part:true,full:'part',m,src,v,ms,audio,input,a:{t:{n:0}},points:[],adLen:0,encoder,rate,frames,from,total,first:m.keys[r.a],last:r.b===m.keys.length?t.n:m.keys[r.b],size:(encoder.bitrate+(audio?sound:0))/8*total}}
 async function* partVideo(p,sets,signal){
   const {src,v,frames:N}=p,{t}=src,fps=v.fps,us=k=>Math.round(k/fps*1e6),fitter=new FrameFitter(src,v,Math.abs(Math.log((src.rot%180?src.H/src.W/src.par:src.W*src.par/src.H)/(v.W/v.H)))<.03?'cover':'contain');
   const crop=f=>!src.rot&&src.par===1&&src.depth===8&&src.matrix===v.matrix&&f.visibleRect&&f.visibleRect.width>=v.W&&f.visibleRect.height>=v.H&&f.visibleRect.width-v.W<=8&&f.visibleRect.height-v.H<=8;
-  const make=(f,k)=>{if(!crop(f))return fitter.convert(f,us(k),us(1));const q=f.visibleRect,mid=x=>x>>2<<1;        // a few spare rows are cut off, without touching the rest
+  /* A larger picture of the same shape goes to the encoder as it is: it scales frames itself, much faster than a canvas. */
+  const shrink=(f,k)=>{const q=f.visibleRect;if(src.rot||src.par!==1||src.depth>8||src.matrix!==v.matrix||!q||fitter.fit!=='cover')return null;const two=x=>Math.floor(x/2)*2,wide=q.width*v.H>q.height*v.W;
+    const w=wide?two(q.height*v.W/v.H):two(q.width),h=wide?two(q.height):two(q.width*v.H/v.W);if(w<=v.W||h<=v.H)return null;const mid=x=>x>>2<<1;
+    return new VideoFrame(f,{timestamp:us(k),duration:us(1),visibleRect:{x:q.x+mid(q.width-w),y:q.y+mid(q.height-h),width:w,height:h},displayWidth:w,displayHeight:h})};
+  const make=(f,k)=>{if(!crop(f))return shrink(f,k)||fitter.convert(f,us(k),us(1));const q=f.visibleRect,mid=x=>x>>2<<1;        // a few spare rows are cut off, without touching the rest
     return new VideoFrame(f,{timestamp:us(k),duration:us(1),visibleRect:{x:q.x+mid(q.width-v.W),y:q.y+mid(q.height-v.H),width:v.W,height:v.H},displayWidth:v.W,displayHeight:v.H})};
   const gop=Math.round(2*fps);let k=0;
   async function* frames(){let held=null,ready=null;
@@ -669,5 +681,5 @@ function ascFor(rate,ch){const i=RATES.indexOf(rate);return new Uint8Array([2<<3
 async function support(){return {
   save:'showSaveFilePicker' in window,encode:!!await videoEncoderConfig(1280,720,30,4e6),decode:await canDecode('VideoDecoder',{codec:'avc1.640028'}),
   audio:await canDecode('AudioDecoder',{codec:'mp4a.40.2',sampleRate:48000,numberOfChannels:2})}}
-return {plan,planPart,scan,run,support,DiskSink,BlobSink,UserError,videoInfo,audioInfo,_test:{parseSPS,parseAvcC,rewriteSlice,ParamSets}}
+return {plan,planPart,guessSize,scan,run,support,DiskSink,BlobSink,UserError,videoInfo,audioInfo,_test:{parseSPS,parseAvcC,rewriteSlice,ParamSets}}
 })();
