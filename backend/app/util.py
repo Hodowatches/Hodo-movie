@@ -6,6 +6,7 @@ import logging
 import os
 import random
 import re
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -36,6 +37,23 @@ def check_id(value: str) -> str:
     return value
 
 
+_file_lock = threading.Lock()
+
+
+def _file_op(fn: Callable[[], T]) -> T:
+    """Windows refuses to replace a file that is being read, and to read one that is being replaced.
+    The lock keeps our own threads apart; the retries wait for other programs such as the antivirus."""
+    for attempt in range(40):
+        try:
+            with _file_lock:
+                return fn()
+        except PermissionError:
+            if attempt == 39:
+                raise
+            time.sleep(0.05)
+    raise AssertionError("unreachable")
+
+
 def write_json(path: Path, data: Any) -> None:
     """Atomic JSON write: write to .part then rename (survives interruption).
 
@@ -47,21 +65,16 @@ def write_json(path: Path, data: Any) -> None:
         json.dump(data, f, ensure_ascii=False, indent=2)
         f.flush()
         os.fsync(f.fileno())
-    for attempt in range(20):
-        try:
-            os.replace(tmp, path)
-            return
-        except PermissionError:  # Windows: another thread or the antivirus has the file open for a moment
-            if attempt == 19:
-                tmp.unlink(missing_ok=True)
-                raise
-            time.sleep(0.05)
+    try:
+        _file_op(lambda: os.replace(tmp, path))
+    except PermissionError:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def read_json(path: Path, default: Any = None) -> Any:
     try:
-        with open(path, encoding="utf-8") as f:
-            return json.load(f)
+        return json.loads(_file_op(lambda: path.read_text(encoding="utf-8")))
     except (FileNotFoundError, json.JSONDecodeError):
         return default
 
