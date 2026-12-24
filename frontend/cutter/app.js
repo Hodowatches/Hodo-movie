@@ -16,12 +16,13 @@ function tab(m){mode=m;for(let id of ['manual','auto','insert']){$(id+'Tab').cla
 $('manualTab').onclick=()=>tab('manual');$('insertTab').onclick=()=>tab('insert');$('autoTab').onclick=()=>tab('auto');
 document.querySelectorAll('[data-min]').forEach(b=>b.onclick=()=>{$('minutes').value=b.dataset.min;updateMinutes()});function updateMinutes(){document.querySelectorAll('[data-min]').forEach(b=>b.classList.toggle('chosen',+b.dataset.min===+$('minutes').value));refresh()}$('minutes').oninput=updateMinutes;
 /* Lossless cut, or a full conversion for Facebook. Chosen for the user when the movie changes its picture size half-way. */
-const SUFFIX={facebook:'_Facebook.mp4',medium:'_720p.mp4',small:'_540p.mp4'},converting=()=>$('outMode').value!=='copy',outName=c=>converting()?c.name.replace(/\.mp4$/,SUFFIX[$('outMode').value]):c.name;
+const SHRINK=['medium','small'],SUFFIX={facebook:'_Facebook.mp4',medium:'_720p.mp4',small:'_540p.mp4'},converting=()=>$('outMode').value!=='copy',outName=c=>converting()?c.name.replace(/\.mp4$/,SUFFIX[$('outMode').value]):c.name;
 function outMode(){const level=$('outMode').value,fb=level!=='copy',mixed=!!movie?.video.sets?.varied;$('cutNote').hidden=mode==='insert'||fb;
-  for(const o of $('outMode').options){o.dataset.name=o.dataset.name||o.textContent;o.textContent=o.dataset.name+(movie?' · ≈ '+size(InsertVideo.guessSize(movie,movie.duration,o.value)):'')}
+  for(const o of $('outMode').options){o.dataset.name=o.dataset.name||o.textContent;const all=x=>InsertVideo.guessSize(movie,movie.duration,x);
+    o.disabled=!!movie&&SHRINK.includes(o.value)&&all(o.value)>all('copy')*.9;o.textContent=o.dataset.name+(movie?o.disabled?' · មិនតូចជាងដើម':' · ≈ '+size(all(o.value)):'')}
   const list=clips.filter(c=>!c.off),seconds=list.length?list.reduce((n,c)=>n+c.r.end-c.r.start,0):movie?.duration,now=movie&&InsertVideo.guessSize(movie,seconds,level),was=movie&&InsertVideo.guessSize(movie,seconds,'copy');
   $('outNote').hidden=!movie||!fb&&!mixed;
-  $('outNote').textContent=(mixed?'⚠ ទំហំរូបភាពក្នុងវីដេអូនេះផ្លាស់ប្តូរនៅកណ្តាលរឿង។ '+(fb?'':'Facebook អាចមិនទទួលឯកសារ Lossless។ '):'')+(fb&&movie?(list.length?list.length+' ភាគដែលបានជ្រើស':'រឿងទាំងមូល')+' ប្រហែល '+size(now)+' (គុណភាពដើម '+size(was)+')។ '+(level==='facebook'?'':now>was*.95?'⚠ វីដេអូដើមតូចរួចហើយ ការបម្លែងនេះមិនធ្វើឱ្យវាតូចជាងទេ។ ':'រូបភាពមិនច្បាស់ដូចដើមទេ។ ')+'ត្រូវបម្លែងរូបភាពទាំងអស់ ដូច្នេះចំណាយពេលយូរជាង។ សូមបើកផ្ទាំងនេះចោលរហូតដល់ចប់។':'')}
+  $('outNote').textContent=(mixed?'⚠ ទំហំរូបភាពក្នុងវីដេអូនេះផ្លាស់ប្តូរនៅកណ្តាលរឿង។ '+(fb?'':'Facebook អាចមិនទទួលឯកសារ Lossless។ '):'')+(fb&&movie?(list.length?list.length+' ភាគដែលបានជ្រើស':'រឿងទាំងមូល')+' ប្រហែល '+size(now)+' (គុណភាពដើម '+size(was)+')។ '+(level==='facebook'?(now>was*1.1?'⚠ ឯកសារនេះធំជាងដើម។ ':''):'រូបភាពមិនច្បាស់ដូចដើមទេ។ ')+'ត្រូវបម្លែងរូបភាពទាំងអស់ ដូច្នេះចំណាយពេលយូរជាង។ សូមបើកផ្ទាំងនេះចោលរហូតដល់ចប់។':'')}
 $('outMode').onchange=()=>{clips.forEach(c=>{c.off=c.done=false});outMode();render()};
 const base=()=>file?.name.replace(/\.[^.]+$/,'')||'video';
 $('trim').onclick=()=>{try{let r=manualRange();if(!r)return;clips.push({r,name:base()+'_clip_'+String(clips.length+1).padStart(2,'0')+'.mp4'});render();note('បានបន្ថែមវីដេអូខ្លីទៅក្នុងបញ្ជី។ ចុចទាញយកខាងក្រោម។')}catch(e){note(e.message,true)}};

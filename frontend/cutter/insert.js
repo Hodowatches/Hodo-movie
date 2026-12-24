@@ -415,15 +415,16 @@ function bitrateFor(v,a,full){const px=v.W*v.H*Math.min(60,Math.max(v.fps,a.fps)
 /* ───────────── a part for Facebook ───────────── */
 /* Converts one part completely: H.264 + AAC stereo, one picture size, a constant frame rate, upright, no edit tricks.
    Portrait and landscape movies become 1080×1920 / 1920×1080 or the same shape in a smaller size, never under 540 pixels. */
-const LEVELS={facebook:{side:1080,sound:192000},medium:{side:720,sound:128000,density:.045,floor:.02,share:.8},small:{side:540,sound:96000,density:.04,floor:.025,share:.5}};
-function facebookSize(v,side){
+/* The small sizes are multiples of 16: some hardware encoders let a green line bleed in from the padding of other sizes. */
+const LEVELS={facebook:{side:1080,step:2,sound:192000},medium:{side:720,step:16,sound:128000,density:.045,floor:.02,share:.8},small:{side:540,step:16,sound:96000,density:.04,floor:.025,share:.5}};
+function facebookSize(v,side,step){
   const turn=v.rot%180,w=turn?v.H:v.W*v.par,h=turn?v.W*v.par:v.H,tall=h>=w;let a=Math.min(w,h),b=Math.max(w,h);if(Math.abs(b/a/(16/9)-1)<.02)b=a*16/9;
-  let s=Math.min(1,side/a,side*16/9/b);if(a*s<540)s=Math.min(540/a,1920/b);const even=x=>Math.max(144,Math.round(x*s/2)*2);return tall?{W:even(a),H:even(b)}:{W:even(b),H:even(a)}}
+  let s=Math.min(1,side/a,side*16/9/b);if(a*s<540)s=Math.min(540/a,1920/b);const even=x=>Math.max(144,Math.round(x*s/step)*step);return tall?{W:even(a),H:even(b)}:{W:even(b),H:even(a)}}
 /* Output size, frame rate and bit rates of one level. The smaller levels stay below the movie's own bit rate, so the file really shrinks. */
 function partShape(m,level='facebook'){
   const src=videoInfo(m),t=src.t,L=LEVELS[level],usual=t.scale/t.dur.slice().sort()[t.n>>1];
   const rate=RATES_FPS.filter(([a,b])=>a/b>23.9&&a/b<=60).reduce((x,y)=>Math.abs(Math.log(y[0]/y[1]/usual))<Math.abs(Math.log(x[0]/x[1]/usual))-1e-4?y:x),fps=rate[0]/rate[1];
-  const hdr=src.depth>8||src.matrix>=9,v={...src,...facebookSize(src,L.side),rot:0,par:1,sar:null,fps,...(hdr?{color:[1,1,1],matrix:1,range:0}:{})},px=v.W*v.H*fps;
+  const hdr=src.depth>8||src.matrix>=9,v={...src,...facebookSize(src,L.side,L.step),rot:0,par:1,sar:null,fps,...(hdr?{color:[1,1,1],matrix:1,range:0}:{})},px=v.W*v.H*fps;
   return {v,rate,fps,sound:L.sound,bitrate:L.share?Math.max(px*L.floor,Math.min(px*L.density,src.bitrate*L.share)):Math.min(8e6,Math.max(px*.05,src.bitrate*(src.avc?1.3:2.2),6e5))}}
 /* Expected bytes for that many seconds; level 'copy' is the lossless cut. */
 function guessSize(m,seconds,level){const a=audioInfo(m);if(level==='copy')return (videoInfo(m).bitrate+(a?a.bitrate:0))/8*seconds;const p=partShape(m,level);return (p.bitrate+(a?p.sound:0))/8*seconds}
