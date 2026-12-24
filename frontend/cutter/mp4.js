@@ -79,6 +79,9 @@ function range(m,from,to){let a=nearest(m,from),b=nearest(m,to);if(b<=a)b=Math.m
    (Facebook, 120 minutes), so a part then ends at the last keyframe that keeps it within that length. */
 const STRICT=3600;
 function splitRanges(m,minutes){let list=[],step=minutes*60,last=0,strict=step>=STRICT;for(let t=step;t<m.duration;t=strict?boundary(m,last)+step:t+step){let k=strict?Math.max(last+1,lower(m.keytimes,t+1e-6)-1):nearest(m,t);if(k>last&&k<m.keys.length){list.push({a:last,b:k,start:boundary(m,last),end:boundary(m,k)});last=k}if(list.length>5000)throw Error('Choose a longer part length')}if(last<m.keys.length)list.push({a:last,b:m.keys.length,start:boundary(m,last),end:m.duration});return list}
+/* Some movies are joined from pieces whose picture size differs, and announce each new size only inside the stream. InsertVideo.scan
+   lists those changes in track.sets; a part must start with the description that is in force there, not the movie's first one. */
+const setsAt=(t,i)=>t.sets?.list.findLast(x=>x.i<=i);
 function makePlan(m,r){let plan=[];for(let t of m.tracks){let a,b;if(t===m.video){a=m.keys[r.a];b=r.b===m.keys.length?t.n:m.keys[r.b]}else{let start=t.origin+r.start*t.scale,end=t.origin+r.end*t.scale;a=Math.max(0,lower(t.dts,start)-1);if(t.dts[a+1]<=start)a++;b=Math.min(t.n,lower(t.dts,end))}if(b<=a||a>=t.n)continue;
 let samples=[],bytes=0,base=t.dts[a],minPts=Infinity,maxPts=-Infinity;
 for(let i=a;i<b;i++){let p=t.dts[i]-base+t.ct[i];minPts=Math.min(minPts,p);maxPts=Math.max(maxPts,p+t.dur[i]);let o=t.offs[i],s=t.sizes[i];if(o+s>m.file.size)throw Error('Invalid sample offset');if(samples.length&&samples.at(-1)[1]===o)samples.at(-1)[1]=o+s;else samples.push([o,o+s]);bytes+=s}
@@ -92,7 +95,7 @@ for(let until=1;lanes.some(l=>l.i<l.p.b);until++)for(let l of lanes){let {t,a,b,
   if(l.i>first)l.p.chunks.push([start,l.i-first])}
 return ranges}
 function outputTrack(p,offset){let {t,a,b}=p,n=b-a,runs=[];p.chunks.forEach(([,count],i)=>{if(!runs.length||runs.at(-1)[1]!==count)runs.push([i+1,count,1])});
-let newSt=[t.stsd.raw,runTable('stts',0,t.dur.subarray(a,b))];
+let newSt=[setsAt(t,a)?.stsd||t.stsd.raw,runTable('stts',0,t.dur.subarray(a,b))];
 if(t.ct.subarray(a,b).some(x=>x!==0)){newSt.push(runTable('ctts',t.ct.subarray(a,b).some(x=>x<0)?1:0,t.ct.subarray(a,b)))}
 newSt.push(full('stsc',0,pack(runs.length),words(runs.flat())),full('stsz',0,pack(0,n),words(t.sizes.subarray(a,b))),full('co64',0,pack(p.chunks.length),(()=>{let out=new Uint8Array(p.chunks.length*8),d=new DataView(out.buffer);p.chunks.forEach(([at],i)=>d.setBigUint64(i*8,BigInt(offset+at)));return out})()));
 if(t.keys){let keys=t.keys.filter(k=>k>=a&&k<b).map(k=>k-a+1);newSt.push(full('stss',0,pack(keys.length),words(keys)))}

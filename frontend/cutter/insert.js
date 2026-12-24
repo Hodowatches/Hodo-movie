@@ -257,6 +257,39 @@ async function* encodeAudio(cfg,blocks,signal){        // Float32 interleaved 10
     jobs.push(enc.flush());yield* out(await Promise.all(jobs))
   }finally{enc.close();blocks.return?.()}}
 
+/* ───────────── movies whose picture size changes inside the stream ───────────── */
+function hevcSize(nal){
+  const r=new BitReader(unescapeNal(nal));r.u(20);const layers=r.u(3);r.u1();r.p+=96;const has=[];
+  for(let i=0;i<layers;i++)has.push([r.u1(),r.u1()]);if(layers)r.p+=2*(8-layers);for(const [p,l] of has)r.p+=(p?88:0)+(l?8:0);
+  r.ue();const c=r.ue();if(c===3)r.u1();let W=r.ue(),H=r.ue();if(r.u1()){const x=c===1||c===2?2:1,y=c===1?2:1;W-=x*(r.ue()+r.ue());H-=y*(r.ue()+r.ue())}return {W,H}}
+/* Reads the parameter sets stored in front of the keyframes. Result in track.sets: null when the format has none, else
+   {hevc, ls, list:[{i, nals, W, H, stsd}], varied}: list holds every change, varied says that the picture size changes. */
+async function scan(m){
+  const t=m.video;if(t.sets!==undefined)return t.sets;const e=sampleEntry(t),hvcC=e.get('hvcC'),avcC=e.get('avcC'),conf=hvcC||avcC;t.sets=null;if(!conf)return null;
+  const hevc=!!hvcC,ls=(conf[hevc?21:4]&3)+1,kinds=hevc?[32,33,34]:[7,8],spsKind=hevc?33:7,kind=n=>hevc?n[0]>>1&63:n[0]&31,first=Object.fromEntries(kinds.map(k=>[k,[]]));
+  if(hevc){let p=23;for(let n=hvcC[22];n--;){const k=hvcC[p]&63;let c=hvcC[p+1]<<8|hvcC[p+2];p+=3;while(c--){const l=hvcC[p]<<8|hvcC[p+1];if(first[k])first[k].push(hvcC.slice(p+2,p+2+l));p+=2+l}}}
+  else{const c=parseAvcC(avcC);first[7]=c.sps;first[8]=c.pps}
+  const describe=(i,nals)=>{const s=nals[spsKind][0];if(!s)return {i,nals};const d=hevc?hevcSize(s):(({width:W,height:H})=>({W,H}))(parseSPS(s));
+    const u=(...v)=>new Uint8Array(v),list=a=>a.flatMap(n=>[u(n.length>>8,n.length&255),n]);
+    const c=hevc?box('hvcC',hvcC.slice(0,22),u(kinds.length),...kinds.flatMap(k=>[u(128|k,0,nals[k].length),...list(nals[k])]))
+      :box('avcC',u(1,s[1],s[2],s[3],avcC[4],0xe0|nals[7].length),...list(nals[7]),u(nals[8].length),...list(nals[8]),...(HIGH.has(s[1])?[u(0xfc|parseSPS(s).chroma,0xf8|parseSPS(s).depth-8,0xf8|parseSPS(s).depth-8,0)]:[]));
+    const head=e.body.slice(0,78);new DataView(head.buffer).setUint16(24,d.W);new DataView(head.buffer).setUint16(26,d.H);
+    return {i,nals,...d,stsd:full('stsd',0,pack(1),box(e.type,head,c,...e.kids.filter(k=>k.type!=='hvcC'&&k.type!=='avcC').map(k=>k.raw)))}};
+  /* the sets in front of keyframe i, reading only the first bytes of the sample */
+  const inBand=async i=>{const end=t.offs[i]+t.sizes[i],found={};let o=t.offs[i],a=null,base=0;
+    const need=async(p,n)=>{if(!a||p<base||p+n>base+a.length){base=p;a=new Uint8Array(await m.file.slice(p,Math.min(end,p+Math.max(n,2048))).arrayBuffer())}return a.subarray(p-base,p-base+n)};
+    while(o+ls<end){const h=await need(o,ls+1);let n=0;for(let k=0;k<ls;k++)n=n*256+h[k];if(!n||o+ls+n>end)break;const k=kind(h.subarray(ls));if(hevc?k<32:k>=1&&k<=5)break;
+      if(kinds.includes(k))(found[k]=found[k]||[]).push((await need(o+ls,n)).slice());o+=ls+n}
+    return found};
+  const list=[{...describe(0,first),stsd:null}],keys=m.keys,JOBS=16;let now=first;
+  for(let at=0;at<keys.length;at+=JOBS){const got=await Promise.all(Array.from(keys.slice(at,at+JOBS),inBand));
+    got.forEach((f,j)=>{const next={...now,...f};if(kinds.every(k=>next[k].length===now[k].length&&next[k].every((n,x)=>same(n,now[k][x]))))return;now=next;const d=describe(keys[at+j],next);if(d.i===0)list.length=0;list.push(d)})}
+  const sized=list.filter(x=>x.W);return t.sets={hevc,ls,kinds,list,varied:sized.some(x=>x.W!==sized[0].W||x.H!==sized[0].H)}}
+function annexB(sets,data,now){                        // length-prefixed sample → start codes, with the sets in force in front of a keyframe
+  const start=new Uint8Array([0,0,0,1]),out=[],own=n=>sets.kinds.includes(sets.hevc?n[0]>>1&63:n[0]&31);
+  if(now)for(const k of sets.kinds)for(const n of now.nals[k])out.push(start,n);
+  for(const n of nals(data,sets.ls))if(!now||!own(n))out.push(start,n);return join(out)}
+
 /* ───────────── pictures ───────────── */
 /* Draws a picture into the movie's frame (aspect ratio, pixel shape, rotation and colour matrix all taken from the movie). */
 class FrameFitter{
@@ -282,8 +315,10 @@ function toI420(p,W,H,matrix,full){
 /* Decodes samples a..b-1 and yields {frame, pts} in display order, pts in the track's own ticks. */
 async function* movieFrames(info,a,b,signal){
   const {t}=info,pts=new Map();
-  async function* chunks(){for(let i=a;i<b;i++){const p=t.dts[i]+t.ct[i],us=Math.round((p-t.origin)/t.scale*1e6);pts.set(us,p);const key=t.keys?t.keys[lower(t.keys,i)]===i:true;yield {type:key?'key':'delta',timestamp:us,duration:Math.round(t.dur[i]/t.scale*1e6),data:await readSample(info,i)}}}
-  for await(const frame of decode('video',videoDecoderConfig(info),chunks(),signal)){const p=pts.get(frame.timestamp);pts.delete(frame.timestamp);if(p===undefined){frame.close();continue}let given=false;try{yield {frame,pts:p};given=true}finally{if(!given)frame.close()}}}
+  const changing=t.sets?.list.length>1,cfg=videoDecoderConfig(info);if(changing)delete cfg.description;     // then every keyframe carries its own parameter sets
+  async function* chunks(){for(let i=a;i<b;i++){const p=t.dts[i]+t.ct[i],us=Math.round((p-t.origin)/t.scale*1e6);pts.set(us,p);const key=t.keys?t.keys[lower(t.keys,i)]===i:true,data=await readSample(info,i);
+    yield {type:key?'key':'delta',timestamp:us,duration:Math.round(t.dur[i]/t.scale*1e6),data:changing?annexB(t.sets,data,key&&setsAt(t,i)):data}}}
+  for await(const frame of decode('video',cfg,chunks(),signal)){const p=pts.get(frame.timestamp);pts.delete(frame.timestamp);if(p===undefined){frame.close();continue}let given=false;try{yield {frame,pts:p};given=true}finally{if(!given)frame.close()}}}
 
 /* ───────────── sound ───────────── */
 function mix(ch,n,to){                                 // planar channels → interleaved with `to` channels
@@ -316,7 +351,7 @@ async function probeAudio(info){                       // what really comes out 
   if(!r)fail('មិនអាចឌិកូដសំឡេងនៃវីដេអូបានទេ។');return info.probe=r}
 
 /* ───────────── planning ───────────── */
-const REASONS={codec:n=>`វីដេអូដើមជា ${n} មិនមែន H.264 8-bit`,gop:()=>'វីដេអូដើមគ្មាន Keyframe (IDR) នៅជិតចំណុចបញ្ចូល'};
+const REASONS={mixed:()=>'ទំហំរូបភាពក្នុងវីដេអូដើមផ្លាស់ប្តូរនៅកណ្តាលរឿង',codec:n=>`វីដេអូដើមជា ${n} មិនមែន H.264 8-bit`,gop:()=>'វីដេអូដើមគ្មាន Keyframe (IDR) នៅជិតចំណុចបញ្ចូល'};
 function validate(m,ad){
   const v=videoInfo(m),a=videoInfo(ad),ms=audioInfo(m),as=audioInfo(ad);
   if([v,ms].some(i=>i&&i.count>1))fail('វីដេអូដើមមាន Edit list ស្មុគស្មាញ។ សូម Export វាឡើងវិញជា MP4 ធម្មតាជាមុនសិន។');
@@ -355,6 +390,7 @@ async function plan(m,ad,times,opt={}){
   if(!times.length)return {points:[],duration,adDuration,total:duration};
   let full=null,points=[];const list=[...times].sort((x,y)=>x-y);
   if(!v.avc||v.fourcc!=='avc1'||!v.sps||v.depth!==8||v.sps.chroma!==1)full='codec';
+  if(!full&&(await scan(m))?.varied)full='mixed';
   const encoder=await videoEncoderConfig(v.W,v.H,Math.max(v.fps,a.fps),bitrateFor(v,a,full));
   let snapped=false;
   if(!full)for(const t of list){let p=await locate(v,t,exact&&encoder);if(!p&&!encoder)p=await locate(v,t,false);if(!p){full='gop';break}if(exact&&!encoder)snapped=true;points.push({req:t,...p})}
@@ -375,6 +411,46 @@ async function plan(m,ad,times,opt={}){
   const size=(full?bitrateFor(v,a,full)/8*v.end:v.bitrate/8*v.end)+(ms?ms.bitrate/8*ms.end:0)+points.length*adLen*((copyAd?a.bitrate:encoder?.bitrate||0)+192000)/8;
   return {m,ad,v,a,ms,as,points,full,reason:full&&REASONS[full](v.name+(v.depth>8?` ${v.depth}-bit`:'')),copyAd,encoder,audio,adLen,adDuration,duration,total,size,snapped,exact,fit:opt.fit||'contain'}}
 function bitrateFor(v,a,full){const px=v.W*v.H*Math.min(60,Math.max(v.fps,a.fps)),floor=px*.1;return Math.min(40e6,Math.max(floor,full?v.bitrate*(v.avc?1.1:1.6):v.bitrate*1.5,1e6))}
+
+/* ───────────── a part for Facebook ───────────── */
+/* Converts one part completely: H.264 + AAC stereo, one picture size, a constant frame rate, upright, no edit tricks.
+   Portrait and landscape movies become 1080×1920 / 1920×1080 or the same shape in a smaller size, never under 540 pixels. */
+function facebookSize(v){
+  const turn=v.rot%180,w=turn?v.H:v.W*v.par,h=turn?v.W*v.par:v.H,tall=h>=w;let a=Math.min(w,h),b=Math.max(w,h);if(Math.abs(b/a/(16/9)-1)<.02)b=a*16/9;
+  let s=Math.min(1,1080/a,1920/b);if(a*s<540)s=Math.min(540/a,1920/b);const even=x=>Math.max(144,Math.round(x*s/2)*2);return tall?{W:even(a),H:even(b)}:{W:even(b),H:even(a)}}
+async function planPart(m,r){
+  const src=videoInfo(m),ms=audioInfo(m),t=src.t;if([src,ms].some(i=>i&&i.count>1))fail('វីដេអូដើមមាន Edit list ស្មុគស្មាញ។ សូម Export វាឡើងវិញជា MP4 ធម្មតាជាមុនសិន។');
+  await scan(m);if(!await canDecode('VideoDecoder',videoDecoderConfig(src)))fail(`Browser នេះមិនអាចអានវីដេអូដើម (${src.name}) បានទេ។ សូមសាក Google Chrome ឬ Microsoft Edge ជំនាន់ថ្មី។`);
+  const usual=t.scale/t.dur.slice().sort()[t.n>>1],rate=RATES_FPS.filter(([a,b])=>a/b>23.9&&a/b<=60).reduce((x,y)=>Math.abs(Math.log(y[0]/y[1]/usual))<Math.abs(Math.log(x[0]/x[1]/usual))-1e-4?y:x),fps=rate[0]/rate[1];
+  const hdr=src.depth>8||src.matrix>=9,v={...src,...facebookSize(src),rot:0,par:1,sar:null,fps,...(hdr?{color:[1,1,1],matrix:1,range:0}:{})};
+  const from=r.a?r.start+src.delay:0,to=r.b===m.keys.length?Math.max(src.end,from+1/fps):r.end+src.delay,frames=Math.max(1,Math.round((to-from)*fps)),total=frames/fps;
+  const px=v.W*v.H*fps,encoder=await videoEncoderConfig(v.W,v.H,fps,Math.min(8e6,Math.max(px*.05,src.bitrate*(src.avc?1.3:2.2),6e5)));
+  if(!encoder)fail('Browser នេះមិនអាចបង្កើតវីដេអូ H.264 បានទេ។ សូមប្រើ Google Chrome ឬ Microsoft Edge ជំនាន់ថ្មីលើកុំព្យូទ័រ។');
+  let audio=null,input=null;if(ms){if(!await canDecode('AudioDecoder',audioDecoderConfig(ms)))fail(`Browser នេះមិនអាចអានសំឡេងវីដេអូដើម (${ms.name}) បានទេ។ សូមបម្លែងសំឡេងជា AAC ជាមុនសិន។`);
+    input=(await probeAudio(ms)).rate;audio={mode:'full',rate:input===44100?44100:48000,channels:2,bitrate:192000}}
+  return {part:true,full:'part',m,src,v,ms,audio,input,a:{t:{n:0}},points:[],adLen:0,encoder,rate,frames,from,total,first:m.keys[r.a],last:r.b===m.keys.length?t.n:m.keys[r.b],size:(encoder.bitrate+(audio?192000:0))/8*total}}
+async function* partVideo(p,sets,signal){
+  const {src,v,frames:N}=p,{t}=src,fps=v.fps,us=k=>Math.round(k/fps*1e6),fitter=new FrameFitter(src,v,Math.abs(Math.log((src.rot%180?src.H/src.W/src.par:src.W*src.par/src.H)/(v.W/v.H)))<.03?'cover':'contain');
+  const crop=f=>!src.rot&&src.par===1&&src.depth===8&&src.matrix===v.matrix&&f.visibleRect&&f.visibleRect.width>=v.W&&f.visibleRect.height>=v.H&&f.visibleRect.width-v.W<=8&&f.visibleRect.height-v.H<=8;
+  const make=(f,k)=>{if(!crop(f))return fitter.convert(f,us(k),us(1));const q=f.visibleRect,mid=x=>x>>2<<1;        // a few spare rows are cut off, without touching the rest
+    return new VideoFrame(f,{timestamp:us(k),duration:us(1),visibleRect:{x:q.x+mid(q.width-v.W),y:q.y+mid(q.height-v.H),width:v.W,height:v.H},displayWidth:v.W,displayHeight:v.H})};
+  const gop=Math.round(2*fps);let k=0;
+  async function* frames(){let held=null,ready=null;
+    const until=function*(end){for(;k<end;k++){if(!ready){ready=make(held,k);held.close();held=null}yield {frame:new VideoFrame(ready,{timestamp:us(k),duration:us(1)}),key:k%gop===0}}};
+    try{for await(const {frame,pts} of movieFrames(src,p.first,p.last,signal)){const at=Math.min(N,Math.round((src.delay+(pts-t.origin)/t.scale-p.from)*fps));
+        if(held||ready)try{yield* until(at)}catch(e){frame.close();throw e}
+        held?.close();ready?.close();ready=null;held=frame}
+      if(held||ready)yield* until(N)}finally{held?.close();ready?.close()}}
+  let n=0;for await(const e of encodeVideo(p.encoder,frames(),signal)){n++;yield {...encodedSample(sets,v,e),dur:p.rate[1]*p.mul,ct:0}}
+  if(n!==N)fail('ការបម្លែងវីដេអូមិនពេញលេញ។ សូមព្យាយាមម្តងទៀត។')}
+async function* partAudio(p,signal){
+  const {audio,input,ms}=p,{rate}=audio,blocks=Math.ceil(p.total*rate/BLOCK);
+  async function* pcm(){let left=blocks+2,buf=new Float32Array(BLOCK*2),fill=0;const rs=rate===input?null:new Resampler(input,rate,2),src=moviePcm({ms,audio:{mode:'full',rate:input,channels:2}},Math.round(p.from*input),signal);
+    try{for(let done=false;left&&!done;){const n=await src.next();done=n.done;let x=done?rs?rs.end():new Float32Array(0):rs?rs.push(n.value):n.value;
+        while(x.length&&left){const l=Math.min(x.length,buf.length-fill);buf.set(x.subarray(0,l),fill);fill+=l;x=x.subarray(l);if(fill===buf.length){yield buf;left--;buf=new Float32Array(BLOCK*2);fill=0}}}
+      while(left-->0){yield buf;buf=new Float32Array(BLOCK*2)}}finally{await src.return()}}
+  let n=0;for await(const e of encodeAudio(audio,pcm(),signal)){if(e.block>=blocks)break;n++;yield {data:e.data,size:e.data.length,dur:BLOCK,ct:0,key:true}}
+  if(n!==blocks+1)throw Error('Audio encoder returned no data')}
 
 /* ───────────── output file ───────────── */
 class DiskSink{                                        // writes straight to the file the user picked
@@ -553,17 +629,17 @@ function aacWindow(d){const r=new BitReader(d.subarray(0,8));const id=r.u(3);r.u
 
 /* ───────────── export ───────────── */
 async function run(p,sink,{signal,onProgress}={}){
-  const {v,ms,audio,m}=p,t=v.t,started=performance.now(),mul=p.full?1:t.scale<10000?Math.ceil(10000/t.scale):1,scale=p.full?90000:t.scale*mul;
+  const {v,ms,audio,m}=p,t=v.t,started=performance.now(),mul=p.part?p.mul=Math.ceil(12000/p.rate[0]):p.full?1:t.scale<10000?Math.ceil(10000/t.scale):1,scale=p.part?p.rate[0]*mul:p.full?90000:t.scale*mul;
   const ctx={mul,scale,audioScale:audio?audio.mode==='copy'?ms.t.scale:audio.rate:0,phase:(phase,x)=>onProgress?.({phase,value:x})};
   const sets=new ParamSets(p.full?null:v.avc),V=new Track(scale),A=audio&&new Track(ctx.audioScale);
   const runsOf=a=>{let r=1;for(let i=1;i<a.length;i++)if(a[i]!==a[i-1])r++;return r};
-  const extra=Math.ceil((p.a.t.n+4)*p.points.length),frames=t.n+extra,ap=audio?Math.ceil(p.total*audio.rate/BLOCK)+64:0;
-  const reserve=65536+frames*4+ap*4+(p.full?frames*8:(runsOf(t.ct)+runsOf(t.dur))*8+extra*12+p.points.length*8000)+(ms&&!p.full?runsOf(ms.t.dur)*8:0)+(t.keys?.length||t.n)*4+Math.ceil(p.total+8)*2*24;
+  const extra=Math.ceil((p.a.t.n+4)*p.points.length),frames=p.part?p.frames:t.n+extra,ap=audio?Math.ceil(p.total*audio.rate/BLOCK)+64:0;
+  const reserve=65536+frames*4+ap*4+(p.full?frames*8:(runsOf(t.ct)+runsOf(t.dur))*8+extra*12+p.points.length*8000)+(ms&&!p.full?runsOf(ms.t.dur)*8:0)+(p.part?frames:t.keys?.length||t.n)*4+Math.ceil(p.total+8)*2*24;
   const ftyp=box('ftyp',te.encode('isom'),pack(512),te.encode('isomiso2avc1mp41'));
   let vs=null,as=null;
   try{
     await sink.open();await sink.start(ftyp,reserve);
-    vs=videoSamples(p,sets,ctx,signal);as=audio?audioSamples(p,ctx,signal):null;
+    vs=p.part?partVideo(p,sets,signal):videoSamples(p,sets,ctx,signal);as=audio?p.part?partAudio(p,signal):audioSamples(p,ctx,signal):null;
     let run_=null;const flush=async()=>{if(run_){const r=run_;run_=null;await sink.ref(r.f,r.a,r.b)}};
     const put=async s=>{if(s.f){if(run_&&run_.f===s.f&&run_.b===s.o)run_.b+=s.size;else{await flush();run_={f:s.f,a:s.o,b:s.o+s.size}}}else{await flush();await sink.bytes(s.data)}};
     const lane=(it,tr)=>({it,tr,time:()=>tr.ticks/tr.scale,done:false});const lanes=[lane(vs,V)];if(as)lanes.push(lane(as,A));
@@ -575,10 +651,10 @@ async function run(p,sink,{signal,onProgress}={}){
     await flush();check(signal);
     const ms_=outScale(m),mt=x=>Math.round(x*ms_),added=p.points.length*p.adLen;
     const vStart=p.full?0:t.origin*mul,vPlay=p.full?V.ticks/scale:Math.max(0,v.end-v.delay)+added,vDelay=p.full?0:v.delay;
-    const aStart=!audio?0:audio.mode==='copy'?ms.t.origin:audio.mode==='full'?BLOCK:0,aDelay=audio?.mode==='copy'?ms.delay:0,aPlay=audio?(A.ticks-aStart)/ctx.audioScale:0;
+    const aStart=!audio?0:audio.mode==='copy'?ms.t.origin:audio.mode==='full'?BLOCK:0,aDelay=audio?.mode==='copy'?ms.delay:0,aPlay=audio?p.part?p.total:(A.ticks-aStart)/ctx.audioScale:0;
     const total=Math.max(vDelay+vPlay,aDelay+aPlay);
     const asc=audio&&(ms&&audio.mode==='copy'?ms.asc:ascFor(audio.rate,audio.channels));
-    const old=child(t.b,'tkhd').body,plainStart=!p.full&&!v.count&&!v.delay&&!t.origin;
+    const old=p.part?join([new Uint8Array(40),pack(0x10000,0,0,0,0x10000,0,0,0,0x40000000,v.W*65536,v.H*65536)]):child(t.b,'tkhd').body,plainStart=!p.full&&!v.count&&!v.delay&&!t.origin;
     const vTrak=base=>box('trak',tkhd(old,1,mt(vDelay+vPlay)),...(plainStart?[]:[elst(mt(vDelay),vStart,mt(vPlay))]),box('mdia',mdhd(scale,V.ticks),hdlr('vide','VideoHandler'),box('minf',box('vmhd',pack(1),new Uint8Array(8)),dinf(),V.stbl(avc1(v,sets.avcC()),base))));
     const aTrak=base=>box('trak',tkhd(null,2,mt(aDelay+aPlay),true),elst(mt(aDelay),aStart,mt(aPlay)),box('mdia',mdhd(ctx.audioScale,A.ticks),hdlr('soun','SoundHandler'),box('minf',full('smhd',0,new Uint8Array(4)),dinf(),A.stbl(mp4a(asc,audio.channels,audio.rate,Math.round(audio.bitrate)),base))));
     const mvhd=()=>{const a=new Uint8Array(108),d=new DataView(a.buffer);d.setUint32(16,ms_);d.setBigUint64(20,BigInt(mt(total)));a.set(pack(0x10000),28);d.setUint16(32,0x100);d.setUint32(44,0x10000);d.setUint32(60,0x10000);d.setUint32(76,0x40000000);d.setUint32(104,3);return full('mvhd',1,a)};
@@ -593,5 +669,5 @@ function ascFor(rate,ch){const i=RATES.indexOf(rate);return new Uint8Array([2<<3
 async function support(){return {
   save:'showSaveFilePicker' in window,encode:!!await videoEncoderConfig(1280,720,30,4e6),decode:await canDecode('VideoDecoder',{codec:'avc1.640028'}),
   audio:await canDecode('AudioDecoder',{codec:'mp4a.40.2',sampleRate:48000,numberOfChannels:2})}}
-return {plan,run,support,DiskSink,BlobSink,UserError,videoInfo,audioInfo,_test:{parseSPS,parseAvcC,rewriteSlice,ParamSets}}
+return {plan,planPart,scan,run,support,DiskSink,BlobSink,UserError,videoInfo,audioInfo,_test:{parseSPS,parseAvcC,rewriteSlice,ParamSets}}
 })();
