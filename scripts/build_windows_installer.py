@@ -17,7 +17,7 @@ def main(out: str) -> None:
                              capture_output=True).stdout.decode().split("\0")
     files = {f"app/{p}": ROOT / p for p in tracked if p}
     files["app/launcher.py"] = SETUP / "launcher.py"
-    for name in ("install.ps1", "start.bat", "requirements.lock.txt"):
+    for name in ("install.ps1", "start.bat", "unpack.py", "requirements.lock.txt"):
         files[f"setup/{name}"] = SETUP / name
     for name in ("INSTALL.bat", "README-KHMER.txt"):
         files[name] = SETUP / name

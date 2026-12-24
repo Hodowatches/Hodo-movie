@@ -92,6 +92,11 @@ function Expand-Tar([string]$Archive, [string]$Into, [string[]]$Members) {
     if ($code -ne 0) { throw "Could not unpack $Archive (tar code $code)" }
 }
 
+function Expand-Bz2([string]$Archive, [string]$Into, [string[]]$Members) {
+    $code = Invoke-Tool $pythonExe (@((Join-Path $PSScriptRoot "unpack.py"), $Archive, $Into) + $Members)
+    if ($code -ne 0) { throw "Could not unpack $Archive (code $code)" }
+}
+
 function Reset-Dir([string]$Path) {
     if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $Path | Out-Null
@@ -183,11 +188,11 @@ try {
         $dest = Join-Path $Models $m.To
         if (Test-Path -LiteralPath $dest) { continue }
         $archive = Get-Download $m.Name
-        Write-Host "  Unpacking, please wait..."
+        Write-Host "  Unpacking, please wait (up to a few minutes)..."
         $x = Join-Path $Tmp $m.Name
         Reset-Dir $x
         $from = $m.From
-        Expand-Tar $archive $x @($m.Files | ForEach-Object { "$from/$_" })
+        Expand-Bz2 $archive $x @($m.Files | ForEach-Object { "$from/$_" })
         Move-Item -LiteralPath (Join-Path $x $from) -Destination $dest   # moved last, so a half-unpacked model is never used
         Remove-Item -LiteralPath $archive -Force
     }

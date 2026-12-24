@@ -2,8 +2,6 @@ name: Windows installer
 on:
   workflow_dispatch:
   pull_request:
-  push:
-    branches: ["claude/project-thread-85m1t6"]
 permissions:
   contents: read
 jobs:
