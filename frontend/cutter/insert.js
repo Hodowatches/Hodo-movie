@@ -573,7 +573,7 @@ async function run(p,sink,{signal,onProgress}={}){
         if(n){l.tr.chunks.push(at);l.tr.per.push(n)}}
       check(signal);ctx.phase('write',Math.min(.999,lanes[0].time()/p.total));if(until%20===0)await new Promise(r=>{const c=new MessageChannel();c.port1.onmessage=()=>{c.port1.close();r()};c.port2.postMessage(0)})}
     await flush();check(signal);
-    const ms_=m.movie.scale,mt=x=>Math.round(x*ms_),added=p.points.length*p.adLen;
+    const ms_=outScale(m),mt=x=>Math.round(x*ms_),added=p.points.length*p.adLen;
     const vStart=p.full?0:t.origin*mul,vPlay=p.full?V.ticks/scale:Math.max(0,v.end-v.delay)+added,vDelay=p.full?0:v.delay;
     const aStart=!audio?0:audio.mode==='copy'?ms.t.origin:audio.mode==='full'?BLOCK:0,aDelay=audio?.mode==='copy'?ms.delay:0,aPlay=audio?(A.ticks-aStart)/ctx.audioScale:0;
     const total=Math.max(vDelay+vPlay,aDelay+aPlay);

@@ -1,6 +1,6 @@
 // node ui.js original.html dist.html mediaDir outDir → drives the real page like a user
-const {chromium}=require('playwright'),fs=require('fs'),path=require('path'),crypto=require('crypto'),url=require('url');
-const [orig,dist,M,O]=process.argv.slice(2),U=f=>url.pathToFileURL(path.resolve(f)).href,sha=f=>crypto.createHash('sha1').update(fs.readFileSync(f)).digest('hex');
+const {chromium}=require('playwright'),fs=require('fs'),path=require('path'),url=require('url');
+const [orig,dist,M,O]=process.argv.slice(2),U=f=>url.pathToFileURL(path.resolve(f)).href,sha=f=>require('child_process').execFileSync('ffmpeg',['-v','error','-i',f,'-map','0','-c','copy','-f','streamhash','-hash','md5','-']).toString();
 let bad=0;const ok=(c,m)=>{console.log((c?'PASS ':'FAIL ')+m);if(!c)bad++};
 (async()=>{const b=await chromium.launch();
 const open=async(f,w=1360,h=900)=>{const p=await b.newPage({viewport:{width:w,height:h},deviceScaleFactor:1});p.setDefaultTimeout(60000);p.errs=[];p.on('pageerror',e=>p.errs.push(e.message));p.on('console',m=>m.type()==='error'&&p.errs.push(m.text()));await p.addInitScript(()=>{delete window.showSaveFilePicker});await p.goto(U(f));return p};
@@ -9,7 +9,7 @@ const cutAll=async(f,tag)=>{const p=await open(f);await p.setInputFiles('#file',
   await p.fill('#start','00:00:30');await p.fill('#end','00:01:15');await p.click('#trim');await get(0);
   await p.click('#autoTab');await p.fill('#minutes','1');await p.click('#split');const n=await p.locator('#clipList .clip-row').count();await get(0);await get(n-1);await p.close();return {n,out,errs:p.errs}};
 const [A,B]=await Promise.all([cutAll(orig,'old'),cutAll(dist,'new')]);
-ok(A.n===B.n&&A.n>2,'automatic split makes '+B.n+' parts, same as the original app');A.out.forEach((f,i)=>ok(sha(f)===sha(B.out[i]),'identical to the original app: '+path.basename(B.out[i])));ok(!B.errs.length,'no page errors '+B.errs);
+ok(A.n===B.n&&A.n>2,'automatic split makes '+B.n+' parts, same as the original app');A.out.forEach((f,i)=>ok(sha(f)===sha(B.out[i]),'same picture and sound data as the original app: '+path.basename(B.out[i])));ok(!B.errs.length,'no page errors '+B.errs);
 const p=await open(dist);await p.click('#insertTab');await p.screenshot({path:O+'/ui0.png',fullPage:true});
 await p.setInputFiles('#adFile',M+'/ad.mp4');await p.setInputFiles('#file',M+'/movie.mp4');await p.waitForFunction(()=>movie&&ad);
 ok(await p.locator('#timePresets button').nth(0).isDisabled(),'preset 00:10:00 is disabled for a 3-minute movie');

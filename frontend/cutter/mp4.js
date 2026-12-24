@@ -12,9 +12,15 @@ const full=(type,ver,...p)=>box(type,pack(ver<<24),...p);
 function boxes(a,start=0,end=a.length){let arr=[];for(let o=start;o+8<=end;){let s=u32(a,o),h=8,t=str(a,o+4);if(s===1){s=u64(a,o+8);h=16}if(!s)s=end-o;if(s<h||o+s>end)throw Error('Invalid MP4 box: '+t);arr.push({type:t,raw:a.subarray(o,o+s),body:a.subarray(o+h,o+s)});o+=s}return arr}
 const child=(b,t)=>boxes(b.body).find(x=>x.type===t);
 const children=b=>boxes(b.body);
+const words=v=>{let a=new Uint8Array(v.length*4),d=new DataView(a.buffer);for(let i=0;i<v.length;i++)d.setUint32(i*4,v[i]);return a};
 const runTable=(type,v,arr)=>{let runs=[];for(let x of arr){if(runs.length&&runs.at(-1)[1]===x)runs.at(-1)[0]++;else runs.push([1,x])}let out=new Uint8Array(4+runs.length*8),d=new DataView(out.buffer);d.setUint32(0,runs.length);for(let i=0;i<runs.length;i++){d.setUint32(4+i*8,runs[i][0]);d.setUint32(8+i*8,runs[i][1])}return full(type,v,out)};
 const table=(b,columns)=>{let a=b.body,n=u32(a,4),r=[];for(let i=0;i<n;i++){let row=[];for(let j=0;j<columns;j++)row.push(u32(a,8+4*(i*columns+j)));r.push(row)}return r};
 function timeInfo(b){let a=b.body,v=a[0],o=v===1?20:12;return {scale:u32(a,o),duration:v===1?u64(a,o+4):u32(a,o+4)}}
+/* Some movies use a very fine movie clock (45158400 ticks a second). Lengths then overflow 32-bit fields after 95 seconds, and an
+   hour-long part claims to last under a second, so sites refuse it. Finished files use an ordinary clock instead. */
+const outScale=m=>m.movie.scale>90000||m.movie.scale<100?1000:m.movie.scale;
+function movieHeader(m,ticks){let a=m.mv.body.slice();new DataView(a.buffer).setUint32(a[0]===1?20:12,outScale(m));return durationBox({type:'mvhd',body:a},ticks,'mvhd')}
+function editList(ticks,start){let wide=ticks>0xffffffff||start>0x7fffffff;return box('edts',full('elst',wide?1:0,pack(1),wide?big(ticks,start):pack(ticks,start),pack(0x00010000)))}
 function durationBox(b,ticks,kind){let a=b.body.slice(),v=a[0],o=kind==='tkhd'?(v===1?28:20):(v===1?24:16),d=new DataView(a.buffer);if(v===1)d.setBigUint64(o,BigInt(Math.round(ticks)));else d.setUint32(o,Math.min(0xffffffff,Math.round(ticks)));return box(b.type,a)}
 const containers=new Set(['moov','trak','mdia','minf','stbl']);
 function track(b,movieScale){let md=child(b,'mdia'),mi=child(md,'minf'),st=child(mi,'stbl'),stsd=child(st,'stsd'),mdhd=child(md,'mdhd'),type=str(child(md,'hdlr').body,8),info=timeInfo(mdhd),scale=info.scale;
@@ -76,17 +82,24 @@ function splitRanges(m,minutes){let list=[],step=minutes*60,last=0,strict=step>=
 function makePlan(m,r){let plan=[];for(let t of m.tracks){let a,b;if(t===m.video){a=m.keys[r.a];b=r.b===m.keys.length?t.n:m.keys[r.b]}else{let start=t.origin+r.start*t.scale,end=t.origin+r.end*t.scale;a=Math.max(0,lower(t.dts,start)-1);if(t.dts[a+1]<=start)a++;b=Math.min(t.n,lower(t.dts,end))}if(b<=a||a>=t.n)continue;
 let samples=[],bytes=0,base=t.dts[a],minPts=Infinity,maxPts=-Infinity;
 for(let i=a;i<b;i++){let p=t.dts[i]-base+t.ct[i];minPts=Math.min(minPts,p);maxPts=Math.max(maxPts,p+t.dur[i]);let o=t.offs[i],s=t.sizes[i];if(o+s>m.file.size)throw Error('Invalid sample offset');if(samples.length&&samples.at(-1)[1]===o)samples.at(-1)[1]=o+s;else samples.push([o,o+s]);bytes+=s}
-let edit=t===m.video?Math.max(0,minPts):Math.max(0,t.origin+r.start*t.scale-base);let playTicks=Math.max(1,Math.min(maxPts-edit,(r.end-r.start)*t.scale));let movieTicks=Math.round(playTicks/t.scale*m.movie.scale);
+let edit=t===m.video?Math.max(0,minPts):Math.max(0,t.origin+r.start*t.scale-base);let playTicks=Math.max(1,Math.min(maxPts-edit,(r.end-r.start)*t.scale));let movieTicks=Math.round(playTicks/t.scale*outScale(m));
 plan.push({t,a,b,samples,bytes,mediaDuration:t.dts[b]-base,edit:Math.round(edit),movieTicks})}return plan}
-function outputTrack(p,offset){let {t,a,b}=p,n=b-a;
+/* Lays the parts out like a normal MP4: about one second of picture, then the same second of sound, and so on.
+   Sites that look at the start of an upload need both there. Fills p.chunks and returns the byte ranges to copy, in order. */
+function interleave(plan){let at=0,ranges=[],lanes=plan.map(p=>{p.chunks=[];return {p,i:p.a}});
+for(let until=1;lanes.some(l=>l.i<l.p.b);until++)for(let l of lanes){let {t,a,b,edit}=l.p,limit=t.dts[a]+edit+until*t.scale,first=l.i,start=at;
+  while(l.i<b&&(t.dts[l.i]<limit)){let o=t.offs[l.i],s=t.sizes[l.i++],last=ranges.at(-1);if(last&&last[1]===o)last[1]=o+s;else ranges.push([o,o+s]);at+=s}
+  if(l.i>first)l.p.chunks.push([start,l.i-first])}
+return ranges}
+function outputTrack(p,offset){let {t,a,b}=p,n=b-a,runs=[];p.chunks.forEach(([,count],i)=>{if(!runs.length||runs.at(-1)[1]!==count)runs.push([i+1,count,1])});
 let newSt=[t.stsd.raw,runTable('stts',0,t.dur.subarray(a,b))];
 if(t.ct.subarray(a,b).some(x=>x!==0)){newSt.push(runTable('ctts',t.ct.subarray(a,b).some(x=>x<0)?1:0,t.ct.subarray(a,b)))}
-newSt.push(full('stsc',0,pack(1,1,n,1)),full('stsz',0,pack(0,n),pack(...[]),(()=>{let out=new Uint8Array(n*4),d=new DataView(out.buffer);for(let i=0;i<n;i++)d.setUint32(i*4,t.sizes[a+i]);return out})()),full('co64',0,pack(1),big(offset)));
-if(t.keys){let keys=t.keys.filter(k=>k>=a&&k<b).map(k=>k-a+1);newSt.push(full('stss',0,pack(keys.length),(()=>{let out=new Uint8Array(keys.length*4),d=new DataView(out.buffer);keys.forEach((x,i)=>d.setUint32(i*4,x));return out})()))}
+newSt.push(full('stsc',0,pack(runs.length),words(runs.flat())),full('stsz',0,pack(0,n),words(t.sizes.subarray(a,b))),full('co64',0,pack(p.chunks.length),(()=>{let out=new Uint8Array(p.chunks.length*8),d=new DataView(out.buffer);p.chunks.forEach(([at],i)=>d.setBigUint64(i*8,BigInt(offset+at)));return out})()));
+if(t.keys){let keys=t.keys.filter(k=>k>=a&&k<b).map(k=>k-a+1);newSt.push(full('stss',0,pack(keys.length),words(keys)))}
 let st=box('stbl',...newSt),mi=box('minf',...children(t.mi).map(x=>x.type==='stbl'?st:x.raw)),md=box('mdia',...children(t.md).map(x=>x.type==='minf'?mi:x.type==='mdhd'?durationBox(t.mdhd,p.mediaDuration,'mdhd'):x.raw));
-let ed=box('edts',full('elst',0,pack(1,p.movieTicks,p.edit,0x00010000)));
-return box('trak',...children(t.b).filter(x=>!['edts','tref','udta'].includes(x.type)).map(x=>x.type==='mdia'?md:x.type==='tkhd'?durationBox(x,p.movieTicks,'tkhd'):x.raw),ed)}
-function cutMP4(m,r){let plan=makePlan(m,r);let bytes=plan.reduce((a,p)=>a+p.bytes,0),duration=Math.max(...plan.map(p=>p.movieTicks));if(!bytes)throw Error('No video samples in the selected section');let header=bytes+8>0xffffffff?join([pack(1),te.encode('mdat'),big(bytes+16)]):join([pack(bytes+8),te.encode('mdat')]);
-function moov(start){let offset=start;return box('moov',durationBox(m.mv,duration,'mvhd'),...plan.map(p=>{let tr=outputTrack(p,offset);offset+=p.bytes;return tr}))}
-let preliminary=moov(0),final=moov(m.ftyp.length+preliminary.length+header.length),parts=[m.ftyp,final,header];for(let p of plan)for(let [a,b] of p.samples)parts.push(m.file.slice(a,b));return new Blob(parts,{type:'video/mp4'})}
+let ed=editList(p.movieTicks,p.edit);
+return box('trak',...children(t.b).filter(x=>!['edts','tref','udta'].includes(x.type)).flatMap(x=>x.type==='mdia'?[md]:x.type==='tkhd'?[durationBox(x,p.movieTicks,'tkhd'),ed]:[x.raw]))}
+function cutMP4(m,r){let plan=makePlan(m,r);let bytes=plan.reduce((a,p)=>a+p.bytes,0),duration=Math.max(...plan.map(p=>p.movieTicks));if(!bytes)throw Error('No video samples in the selected section');let ranges=interleave(plan);let header=bytes+8>0xffffffff?join([pack(1),te.encode('mdat'),big(bytes+16)]):join([pack(bytes+8),te.encode('mdat')]);
+function moov(start){return box('moov',movieHeader(m,duration),...plan.map(p=>outputTrack(p,start)))}
+let preliminary=moov(0),final=moov(m.ftyp.length+preliminary.length+header.length),parts=[m.ftyp,final,header];for(let [a,b] of ranges)parts.push(m.file.slice(a,b));return new Blob(parts,{type:'video/mp4'})}
 
