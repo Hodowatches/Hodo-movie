@@ -92,7 +92,7 @@ async function saveParts(list){
         if(dir){name=await freeName(dir,name);handle=await dir.getFileHandle(name,{create:true})}
         if(fb){const r=await InsertVideo.run(await InsertVideo.planPart(movie,c.r,$('outMode').value),handle?new InsertVideo.DiskSink(handle):new InsertVideo.BlobSink(),{signal:job.signal,onProgress:({value})=>show(value)});if(!handle)sendDownload(r.file,name)}
         else{const file=await cutMovie(movie,c.r);job.signal.throwIfAborted();
-          if(handle){let done=0;await file.stream().pipeThrough(new TransformStream({transform(x,out){done+=x.length;show(done/file.size);out.enqueue(x)}})).pipeTo(await handle.createWritable(),{signal:job.signal});if((await handle.getFile()).size!==file.size)throw Error('Output check failed')}
+          if(handle){const w=await handle.createWritable();try{for(let o=0;o<file.size;o+=32*1024**2){job.signal.throwIfAborted();await w.write(file.slice(o,o+32*1024**2));show(Math.min(1,o/file.size))}job.signal.throwIfAborted();await w.close()}catch(e){await w.abort().catch(()=>{});throw e}if((await handle.getFile()).size!==file.size)throw Error('Output check failed')}
           else{sendDownload(file,name);await new Promise(r=>setTimeout(r,800))}}
         c.done=true;c.off=true;saved++;c.progress='✓ រួចរាល់';
       }catch(e){if(handle)await dir.removeEntry(name).catch(()=>{});           // only the unfinished file made just above

@@ -201,6 +201,10 @@ async function isIDR(info,i){                          // true only for a real I
   while(o+ls<end){const h=await reader(info.file).get(o,ls+1);let n=0;for(let k=0;k<ls;k++)n=n*256+h[k];const ty=h[ls]&31;if(ty>=1&&ty<=5){v=ty===5;break}o+=ls+n}
   c.set(i,v);return v}
 
+async function startsIDR(info,i){                      // the same from a small read of its own, for looking far ahead; false when unsure
+  const {t}=info,ls=info.avc.lengthSize,a=new Uint8Array(await info.file.slice(t.offs[i],t.offs[i]+Math.min(t.sizes[i],8192)).arrayBuffer());
+  for(let o=0;o+ls<a.length;){let n=0;for(let k=0;k<ls;k++)n=n*256+a[o+k];const ty=a[o+ls]&31;if(ty>=1&&ty<=5)return ty===5;o+=ls+n}return false}
+
 /* ───────────── codecs ───────────── */
 /* A tiny async queue: producers push, one consumer waits. */
 class Mailbox{constructor(){this.q=[];this.err=null;this.wake=null}
@@ -239,6 +243,12 @@ async function videoEncoderConfig(W,H,fps,bitrate){
 const colorSpace=i=>{const [matrix,primaries]=i.matrix===1?['bt709','bt709']:i.matrix>=9?['bt2020-ncl','bt2020']:['smpte170m','smpte170m'];return {matrix,primaries,transfer:'bt709',fullRange:!!i.range}};
 const videoDecoderConfig=i=>i.codec?{codec:i.codec,...(i.desc?{description:i.desc}:{}),codedWidth:i.W,codedHeight:i.H,...(i.color?{}:{colorSpace:colorSpace(i)})}:null;   // untagged colours: state our assumption
 const audioDecoderConfig=i=>i.codec?{codec:i.codec,sampleRate:i.rate,numberOfChannels:i.channels,...(i.desc?{description:i.desc}:{})}:null;
+/* Without a hardware H.264 encoder every picture has to come back from the graphics card, which takes longer than all the rest:
+   then the movie is decoded in software as well, when the browser can do that for its format. The pictures are the same.
+   Otherwise (HEVC) Grabber brings them back faster than the browser does by itself. */
+async function pickDecoder(info,encoder){
+  if(info.soft!==undefined||!encoder)return;const slow=!(await VideoEncoder.isConfigSupported({...encoder,hardwareAcceleration:'prefer-hardware'}).catch(()=>({}))).supported;
+  info.soft=slow&&await canDecode('VideoDecoder',{...videoDecoderConfig(info),hardwareAcceleration:'prefer-software'});info.grab=slow&&!info.soft&&info.depth===8&&info.matrix===1&&!info.range}
 async function canDecode(kind,cfg){const D=window[kind];if(!cfg||!D)return false;try{return (await D.isConfigSupported(cfg)).supported}catch{return false}}
 
 class AacEncoder{                                      // FFmpeg's AAC-LC encoder in a worker; same result in every browser
@@ -246,8 +256,8 @@ class AacEncoder{                                      // FFmpeg's AAC-LC encode
     this.w=new Worker(url);this.fail=e=>{this.dead=e;this.wait.forEach(p=>p[1](e));this.wait.clear()};this.w.onerror=e=>this.fail(codecFailure('មិនអាចបើកកម្មវិធីបង្កើតសំឡេង AAC',e));
     this.w.onmessage=({data})=>{const p=this.wait.get(data.id);this.wait.delete(data.id);data.success?p?.[0](data.data):p?.[1](codecFailure('មិនអាចបង្កើតសំឡេង AAC',data.error))};
     this.ready=this.send({type:'init',data:{numberOfChannels:channels,sampleRate:rate,bitrate}}).then(r=>{URL.revokeObjectURL(url);this.ctx=r.ctx;this.asc=new Uint8Array(r.extradata)})}
-  send(command){if(this.dead)return Promise.reject(this.dead);const id=this.id++;return new Promise((a,b)=>{this.wait.set(id,[a,b]);this.w.postMessage({id,command})})}
-  encode(pcm,block){return this.send({type:'encode',data:{ctx:this.ctx,audioData:pcm.buffer,timestamp:block*BLOCK}}).then(r=>r.packets)}
+  send(command){if(this.dead)return Promise.reject(this.dead);const id=this.id++,job=new Promise((a,b)=>{this.wait.set(id,[a,b]);this.w.postMessage({id,command})});job.catch(()=>{});return job}
+  encode(pcm,block){const job=this.send({type:'encode',data:{ctx:this.ctx,audioData:pcm.buffer,timestamp:block*BLOCK}}).then(r=>r.packets);job.catch(()=>{});return job}
   flush(){return this.send({type:'flush',data:{ctx:this.ctx}}).then(r=>r.packets)}
   close(){this.w.terminate();this.fail(aborted())}
 }
@@ -312,11 +322,48 @@ function toI420(p,W,H,matrix,full){
       out[o]=yr*r0+yg*g0+yb*b0+yh>>16;out[o+1]=yr*r1+yg*g1+yb*b1+yh>>16;out[q]=yr*r2+yg*g2+yb*b2+yh>>16;out[q+1]=yr*r3+yg*g3+yb*b3+yh>>16;
       const r=r0+r1+r2+r3,g=g0+g1+g2+g3,b=b0+b1+b2+b3;out[U+c]=ur*r+ug*g+ub*b+ch>>16;out[V+c]=vr*r+vg*g+vb*b+ch>>16}}
   return out}
+/* Brings decoded pictures from the graphics card into memory, several on their way at once, so nobody waits for a single one.
+   A shader packs each picture as NV12 (BT.709, limited range) into an RGBA target, four bytes per pixel. */
+class Grabber{
+  static make(){try{return new Grabber()}catch(e){console.warn(e);return null}}
+  constructor(){
+    const gl=this.gl=new OffscreenCanvas(1,1).getContext('webgl2',{antialias:false,powerPreference:'high-performance'});if(!gl)throw Error('No WebGL 2');
+    const shader=(type,code)=>{const s=gl.createShader(type);gl.shaderSource(s,'#version 300 es\n'+code);gl.compileShader(s);if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(s));return s},prog=gl.createProgram();
+    gl.attachShader(prog,shader(gl.VERTEX_SHADER,'void main(){gl_Position=vec4(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.,0,1);}'));
+    gl.attachShader(prog,shader(gl.FRAGMENT_SHADER,`precision highp float;uniform sampler2D s;uniform ivec2 z;out vec4 o;const vec3 k=vec3(.2126,.7152,.0722);
+      vec3 P(int x,int y){return texelFetch(s,min(ivec2(x,y),z-1),0).rgb;}
+      float Y(int x,int y){return (16.+219.*dot(P(x,y),k))/255.;}
+      vec2 C(int x,int y){vec3 r=(P(x,y)+P(x+1,y)+P(x,y+1)+P(x+1,y+1))/4.;float l=dot(r,k);return (128.+224.*vec2((r.b-l)/1.8556,(r.r-l)/1.5748))/255.;}
+      void main(){ivec2 p=ivec2(gl_FragCoord.xy);int x=p.x*4,y=(p.y-z.y)*2;o=p.y<z.y?vec4(Y(x,p.y),Y(x+1,p.y),Y(x+2,p.y),Y(x+3,p.y)):vec4(C(x,y),C(x+2,y));}`));
+    gl.linkProgram(prog);if(!gl.getProgramParameter(prog,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(prog));gl.useProgram(prog);this.z=gl.getUniformLocation(prog,'z');
+    const texture=()=>{const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);return t};
+    this.target=texture();gl.bindFramebuffer(gl.FRAMEBUFFER,gl.createFramebuffer());this.input=texture();this.free=[0,1,2,3].map(()=>({b:gl.createBuffer(),n:0}));this.W=this.H=0}
+  start(f,pts){                                        // takes the frame over
+    const {gl}=this,{width:W,height:H}=f.visibleRect,w=Math.ceil(W/4),h=H*3/2,g=this.free.pop();
+    if(W!==this.W||H!==this.H){gl.bindTexture(gl.TEXTURE_2D,this.target);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,w,h,0,gl.RGBA,gl.UNSIGNED_BYTE,null);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,this.target,0);
+      gl.viewport(0,0,w,h);gl.uniform2i(this.z,W,H);gl.bindTexture(gl.TEXTURE_2D,this.input);this.W=W;this.H=H}
+    const plain=new VideoFrame(f,{displayWidth:W,displayHeight:H});gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,gl.RGBA,gl.UNSIGNED_BYTE,plain);plain.close();gl.drawArrays(gl.TRIANGLES,0,3);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER,g.b);if(g.n!==w*h*4)gl.bufferData(gl.PIXEL_PACK_BUFFER,g.n=w*h*4,gl.STREAM_READ);gl.readPixels(0,0,w,h,gl.RGBA,gl.UNSIGNED_BYTE,0);gl.bindBuffer(gl.PIXEL_PACK_BUFFER,null);
+    const job={g,W,H,w,pts,at:f.timestamp,fence:gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE,0)};gl.flush();return job}
+  async finish(j,signal){
+    const {gl}=this;for(;;){check(signal);const s=gl.isContextLost()?gl.WAIT_FAILED:gl.clientWaitSync(j.fence,0,0);if(s===gl.WAIT_FAILED)throw Error('The graphics card was reset');if(s!==gl.TIMEOUT_EXPIRED)break;await turn()}
+    const data=new Uint8Array(j.g.n);gl.deleteSync(j.fence);gl.bindBuffer(gl.PIXEL_PACK_BUFFER,j.g.b);gl.getBufferSubData(gl.PIXEL_PACK_BUFFER,0,data);gl.bindBuffer(gl.PIXEL_PACK_BUFFER,null);if(!this.ok){const e=gl.getError();if(e)throw Error('WebGL error '+e);this.ok=true}
+    this.free.push(j.g);const stride=j.w*4;
+    return {pts:j.pts,frame:new VideoFrame(data,{format:'NV12',codedWidth:j.W,codedHeight:j.H,timestamp:j.at,layout:[{offset:0,stride},{offset:stride*j.H,stride}],transfer:[data.buffer],colorSpace:colorSpace({matrix:1,range:0})})}}
+  async* through(frames,signal){                       // {frame, pts} from the decoder → the same pictures in memory
+    const jobs=[];try{for await(const x of frames){const r=x.frame.visibleRect;
+        if(!r||r.width%2||r.height%2)throw Error('Unexpected picture size');try{jobs.push(this.start(x.frame,x.pts))}finally{x.frame.close()}
+        if(!this.free.length)yield await this.finish(jobs.shift(),signal)}
+      while(jobs.length)yield await this.finish(jobs.shift(),signal)
+    }finally{for(const j of jobs){this.gl.deleteSync(j.fence);this.free.push(j.g)}}}
+  close(){this.gl.getExtension('WEBGL_lose_context')?.loseContext()}
+}
+const turn=()=>new Promise(r=>{const c=new MessageChannel();c.port1.onmessage=()=>{c.port1.close();r()};c.port2.postMessage(0)});   // not slowed down in a tab that is not in front
 /* Decodes samples a..b-1 and yields {frame, pts} in display order, pts in the track's own ticks. */
-async function* movieFrames(info,a,b,signal){
+async function* movieFrames(info,a,b,signal,clean){                // clean: leave out pictures that are shown before the first one, they need pictures from before a
   const {t}=info,pts=new Map();
-  const changing=t.sets?.list.length>1,cfg=videoDecoderConfig(info);if(changing)delete cfg.description;     // then every keyframe carries its own parameter sets
-  async function* chunks(){for(let i=a;i<b;i++){const p=t.dts[i]+t.ct[i],us=Math.round((p-t.origin)/t.scale*1e6);pts.set(us,p);const key=t.keys?t.keys[lower(t.keys,i)]===i:true,data=await readSample(info,i);
+  const changing=t.sets?.list.length>1,cfg=videoDecoderConfig(info);if(info.soft)cfg.hardwareAcceleration='prefer-software';if(changing)delete cfg.description;     // then every keyframe carries its own parameter sets
+  async function* chunks(){for(let i=a;i<b;i++){const p=t.dts[i]+t.ct[i];if(clean&&p<t.dts[a]+t.ct[a])continue;const us=Math.round((p-t.origin)/t.scale*1e6);pts.set(us,p);const key=t.keys?t.keys[lower(t.keys,i)]===i:true,data=await readSample(info,i);
     yield {type:key?'key':'delta',timestamp:us,duration:Math.round(t.dur[i]/t.scale*1e6),data:changing?annexB(t.sets,data,key&&setsAt(t,i)):data}}}
   for await(const frame of decode('video',cfg,chunks(),signal)){const p=pts.get(frame.timestamp);pts.delete(frame.timestamp);if(p===undefined){frame.close();continue}let given=false;try{yield {frame,pts:p};given=true}finally{if(!given)frame.close()}}}
 
@@ -392,6 +439,7 @@ async function plan(m,ad,times,opt={}){
   if(!v.avc||v.fourcc!=='avc1'||!v.sps||v.depth!==8||v.sps.chroma!==1)full='codec';
   if(!full&&(await scan(m))?.varied)full='mixed';
   const encoder=await videoEncoderConfig(v.W,v.H,Math.max(v.fps,a.fps),bitrateFor(v,a,full));
+  for(const i of [v,a])await pickDecoder(i,encoder);
   let snapped=false;
   if(!full)for(const t of list){let p=await locate(v,t,exact&&encoder);if(!p&&!encoder)p=await locate(v,t,false);if(!p){full='gop';break}if(exact&&!encoder)snapped=true;points.push({req:t,...p})}
   if(full)points=list.map(t=>({req:t,time:Math.min(Math.max(t,0),v.end)}));
@@ -435,26 +483,47 @@ async function planPart(m,r,level='facebook'){
   const from=r.a?r.start+src.delay:0,to=r.b===m.keys.length?Math.max(src.end,from+1/fps):r.end+src.delay,frames=Math.max(1,Math.round((to-from)*fps)),total=frames/fps;
   const encoder=await videoEncoderConfig(v.W,v.H,fps,bitrate);
   if(!encoder)fail('Browser នេះមិនអាចបង្កើតវីដេអូ H.264 បានទេ។ សូមប្រើ Google Chrome ឬ Microsoft Edge ជំនាន់ថ្មីលើកុំព្យូទ័រ។');
+  await pickDecoder(src,encoder);
   let audio=null,input=null;if(ms){if(!await canDecode('AudioDecoder',audioDecoderConfig(ms)))fail(`Browser នេះមិនអាចអានសំឡេងវីដេអូដើម (${ms.name}) បានទេ។ សូមបម្លែងសំឡេងជា AAC ជាមុនសិន។`);
     input=(await probeAudio(ms)).rate;audio={mode:'full',rate:input===44100?44100:48000,channels:2,bitrate:sound}}
   return {part:true,full:'part',m,src,v,ms,audio,input,a:{t:{n:0}},points:[],adLen:0,encoder,rate,frames,from,total,first:m.keys[r.a],last:r.b===m.keys.length?t.n:m.keys[r.b],size:(encoder.bitrate+(audio?sound:0))/8*total}}
 async function* partVideo(p,sets,signal){
   const {src,v,frames:N}=p,{t}=src,fps=v.fps,us=k=>Math.round(k/fps*1e6),fitter=new FrameFitter(src,v,Math.abs(Math.log((src.rot%180?src.H/src.W/src.par:src.W*src.par/src.H)/(v.W/v.H)))<.03?'cover':'contain');
-  const crop=f=>!src.rot&&src.par===1&&src.depth===8&&src.matrix===v.matrix&&f.visibleRect&&f.visibleRect.width>=v.W&&f.visibleRect.height>=v.H&&f.visibleRect.width-v.W<=8&&f.visibleRect.height-v.H<=8;
+  const square=Math.abs(src.par-1)<.01;                    // 404:405 pixels and the like count as square: nobody sees it, and the fast way stays open
+  const crop=f=>!src.rot&&square&&src.depth===8&&src.matrix===v.matrix&&f.visibleRect&&f.visibleRect.width>=v.W&&f.visibleRect.height>=v.H&&f.visibleRect.width-v.W<=8&&f.visibleRect.height-v.H<=8;
   /* A larger picture of the same shape goes to the encoder as it is: it scales frames itself, much faster than a canvas. */
-  const shrink=(f,k)=>{const q=f.visibleRect;if(src.rot||src.par!==1||src.depth>8||src.matrix!==v.matrix||!q||fitter.fit!=='cover')return null;const two=x=>Math.floor(x/2)*2,wide=q.width*v.H>q.height*v.W;
+  const shrink=(f,k)=>{const q=f.visibleRect;if(src.rot||!square||src.depth>8||src.matrix!==v.matrix||!q||fitter.fit!=='cover')return null;const two=x=>Math.floor(x/2)*2,wide=q.width*v.H>q.height*v.W;
     const w=wide?two(q.height*v.W/v.H):two(q.width),h=wide?two(q.height):two(q.width*v.H/v.W);if(w<=v.W||h<=v.H)return null;const mid=x=>x>>2<<1;
     return new VideoFrame(f,{timestamp:us(k),duration:us(1),visibleRect:{x:q.x+mid(q.width-w),y:q.y+mid(q.height-h),width:w,height:h},displayWidth:w,displayHeight:h})};
   const make=(f,k)=>{if(!crop(f))return shrink(f,k)||fitter.convert(f,us(k),us(1));const q=f.visibleRect,mid=x=>x>>2<<1;        // a few spare rows are cut off, without touching the rest
     return new VideoFrame(f,{timestamp:us(k),duration:us(1),visibleRect:{x:q.x+mid(q.width-v.W),y:q.y+mid(q.height-v.H),width:v.W,height:v.H},displayWidth:v.W,displayHeight:v.H})};
-  const gop=Math.round(2*fps);let k=0;
-  async function* frames(){let held=null,ready=null;
-    const until=function*(end){for(;k<end;k++){if(!ready){ready=make(held,k);held.close();held=null}yield {frame:new VideoFrame(ready,{timestamp:us(k),duration:us(1)}),key:k%gop===0}}};
-    try{for await(const {frame,pts} of movieFrames(src,p.first,p.last,signal)){const at=Math.min(N,Math.round((src.delay+(pts-t.origin)/t.scale-p.from)*fps));
-        if(held||ready)try{yield* until(at)}catch(e){frame.close();throw e}
+  const gop=Math.round(2*fps),pts=i=>t.dts[i]+t.ct[i],place=x=>Math.min(N,Math.round((src.delay+(x-t.origin)/t.scale-p.from)*fps));
+  /* The part is cut at keyframes into pieces of about ten seconds, and two pieces are converted side by side. */
+  const pieces=[{a:p.first,k:0,since:-Infinity}];
+  for(let i=t.keys?lower(t.keys,p.first+1):p.first+1;i<(t.keys?t.keys.length:p.last);i++){const x=t.keys?t.keys[i]:i,last=pieces.at(-1),k=place(pts(x));if(x>=p.last)break;
+    if(k-last.k<10*fps||N-k<2*fps||src.avc&&!await startsIDR(src,x))continue;let b=x+1;while(b<p.last&&pts(b)<pts(x))b++;      // pictures shown before the keyframe but stored after it belong to the piece before
+    Object.assign(last,{b:b>x+1?b:x,end:k,until:pts(x)});pieces.push({a:x,k,since:pts(x)})}
+  Object.assign(pieces.at(-1),{b:p.last,end:N,until:Infinity});
+  const grabbers=[];
+  async function* frames(s,stop){let held=null,ready=null,k=s.k;const grab=src.grab&&!s.retried?grabbers.pop()||Grabber.make():null;
+    const until=function*(end){for(;k<end;k++){if(!ready){ready=make(held,k);held.close();held=null}yield {frame:new VideoFrame(ready,{timestamp:us(k),duration:us(1)}),key:(k-s.k)%gop===0}}};
+    const all=movieFrames(src,s.a,s.b,stop,true);
+    try{for await(const {frame,pts} of grab?grab.through(all,stop):all){if(pts<s.since||pts>=s.until){frame.close();continue}
+        if(held||ready)try{yield* until(Math.min(s.end,place(pts)))}catch(e){frame.close();throw e}
         held?.close();ready?.close();ready=null;held=frame}
-      if(held||ready)yield* until(N)}finally{held?.close();ready?.close()}}
-  let n=0;for await(const e of encodeVideo(p.encoder,frames(),signal)){n++;yield {...encodedSample(sets,v,e),dur:p.rate[1]*p.mul,ct:0}}
+      if(held||ready)yield* until(s.end);if(grab)grabbers.push(grab)}finally{held?.close();ready?.close();if(grab&&!grabbers.includes(grab))grab.close()}}
+  const own=new AbortController(),stop=own.signal,cancel=()=>own.abort();signal?.addEventListener('abort',cancel);if(signal?.aborted)cancel();
+  let width=(navigator.hardwareConcurrency||2)>=4?2:1,running=0,next=0,now=0,n=0;
+  const work=async s=>{running++;s.out=new Mailbox();
+    try{for await(const e of encodeVideo(p.encoder,frames(s,stop),stop)){s.out.push(e)}s.done=true;s.out.ping()}
+    catch(e){if(s.taken||s.again||stop.aborted)s.out.fail(e);else{width=1;s.again=true;s.out.q=[]}}      // e.g. no room for a second hardware encoder: once more, alone
+    finally{running--;fill()}};
+  const fill=()=>{if(stop.aborted)return;const again=pieces.find(s=>s?.again&&!s.retried);if(again){if(!running){again.retried=true;const old=again.out;work(again);old.ping()}return}
+    while(running<width&&next<pieces.length&&next<now+4)work(pieces[next++])};
+  try{for(;now<pieces.length;now++){const s=pieces[now];fill();let k=0;
+      for(;;){check(signal);if(s.out.err)throw s.out.err;if(s.out.q.length){s.taken=true;const e=s.out.q.shift();k++;yield {...encodedSample(sets,v,e),dur:p.rate[1]*p.mul,ct:0};continue}if(s.done)break;await s.out.wait()}
+      n+=k;pieces[now]=null}
+  }finally{signal?.removeEventListener('abort',cancel);own.abort();grabbers.forEach(g=>g.close())}
   if(n!==N)fail('ការបម្លែងវីដេអូមិនពេញលេញ។ សូមព្យាយាមម្តងទៀត។')}
 async function* partAudio(p,signal){
   const {audio,input,ms}=p,{rate}=audio,blocks=Math.ceil(p.total*rate/BLOCK);
@@ -660,7 +729,7 @@ async function run(p,sink,{signal,onProgress}={}){
       for(const l of lanes){if(l.done||l.time()>=until)continue;let n=0;await flush();const at=sink.pos;
         while(l.time()<until){const x=await l.it.next();if(x.done){l.done=true;break}await put(x.value);l.tr.add(x.value);n++}
         if(n){l.tr.chunks.push(at);l.tr.per.push(n)}}
-      check(signal);ctx.phase('write',Math.min(.999,lanes[0].time()/p.total));if(until%20===0)await new Promise(r=>{const c=new MessageChannel();c.port1.onmessage=()=>{c.port1.close();r()};c.port2.postMessage(0)})}
+      check(signal);ctx.phase('write',Math.min(.999,lanes[0].time()/p.total));if(until%20===0)await turn()}
     await flush();check(signal);
     const ms_=outScale(m),mt=x=>Math.round(x*ms_),added=p.points.length*p.adLen;
     const vStart=p.full?0:t.origin*mul,vPlay=p.full?V.ticks/scale:Math.max(0,v.end-v.delay)+added,vDelay=p.full?0:v.delay;
