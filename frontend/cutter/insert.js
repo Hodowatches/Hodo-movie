@@ -322,6 +322,36 @@ function toI420(p,W,H,matrix,full){
       out[o]=yr*r0+yg*g0+yb*b0+yh>>16;out[o+1]=yr*r1+yg*g1+yb*b1+yh>>16;out[q]=yr*r2+yg*g2+yb*b2+yh>>16;out[q+1]=yr*r3+yg*g3+yb*b3+yh>>16;
       const r=r0+r1+r2+r3,g=g0+g1+g2+g3,b=b0+b1+b2+b3;out[U+c]=ur*r+ug*g+ub*b+ch>>16;out[V+c]=vr*r+vg*g+vb*b+ch>>16}}
   return out}
+/* A picture laid over the movie: {image, every, show, width, place}. It appears at every multiple of `every` seconds of the finished
+   part and stays for `show` seconds; width is a share of the picture's width, place is [x, y] from 0 (left, top) to 1.
+   Only the pixels under it change: they are blended in the movie's own YUV, the rest of the frame is copied as it is. */
+class Stamp{
+  constructor(o,info){Object.assign(this,{o,info,cache:new Map()})}
+  at(sec){const {every,show}=this.o,k=Math.floor((sec+1e-3)/every);return k>=1&&sec+1e-3-k*every<show}
+  windows(length){const w=[];for(let t=this.o.every;t<length-.05;t+=this.o.every)w.push([t,Math.min(length,t+this.o.show)]);return w}
+  static box(o,w,h){                                   // where the picture goes in an upright frame of that size
+    const s=Math.min(w*o.width/o.image.width,h/o.image.height),W=o.image.width*s,H=o.image.height*s,gap=Math.min(w,h)*.03,x=Math.min(gap,(w-W)/2),y=Math.min(gap,(h-H)/2);
+    return {x:x+(w-W-2*x)*o.place[0],y:y+(h-H-2*y)*o.place[1],w:W,h:H}}
+  raster(W,H){                                         // the picture in the frame's pixels and colours, ready for blending
+    const key=W+'x'+H;let r=this.cache.get(key);if(r)return r;const {rot=0,par=1,matrix,range}=this.info,turned=rot%180,w=turned?H:W*par,h=turned?W*par:H;
+    const c=new OffscreenCanvas(W,H),g=c.getContext('2d',{willReadFrequently:true}),b=Stamp.box(this.o,w,h);g.imageSmoothingQuality='high';
+    g.translate(W/2,H/2);g.scale(1/par,1);g.rotate(-rot*Math.PI/180);g.drawImage(this.o.image,b.x-w/2,b.y-h/2,b.w,b.h);
+    const p=g.getImageData(0,0,W,H).data;let x0=W,y0=H,x1=0,y1=0;for(let y=0,i=3;y<H;y++)for(let x=0;x<W;x++,i+=4)if(p[i]){if(x<x0)x0=x;if(x>=x1)x1=x+1;if(y<y0)y0=y;if(y>=y1)y1=y+1}
+    x0&=~1;y0&=~1;x1=Math.min(W,x1+1&~1);y1=Math.min(H,y1+1&~1);const n=Math.max(0,x1-x0),m=Math.max(0,y1-y0),cw=n>>1,ch=m>>1;
+    const [kr,kb]=matrix===1?[.2126,.0722]:matrix>=9?[.2627,.0593]:[.299,.114],kg=1-kr-kb,ys=range?1:219/255,cs=range?1:224/255,yo=range?0:16;
+    const Y=new Float32Array(n*m),A=new Float32Array(n*m),U=new Float32Array(cw*ch),V=new Float32Array(cw*ch),C=new Float32Array(cw*ch);      // colours already multiplied by the coverage; A and C: what is left of the movie
+    for(let y=0;y<m;y++)for(let x=0;x<n;x++){const i=((y+y0)*W+x+x0)*4,a=p[i+3]/255,l=kr*p[i]+kg*p[i+1]+kb*p[i+2],q=(y>>1)*cw+(x>>1),k=y*n+x;
+      Y[k]=(yo+ys*l)*a;A[k]=1-a;U[q]+=(128+cs*(p[i+2]-l)/(2*(1-kb)))*a/4;V[q]+=(128+cs*(p[i]-l)/(2*(1-kr)))*a/4;C[q]+=(1-a)/4}
+    this.cache.set(key,r={x0,y0,n,m,cw,ch,Y,A,U,V,C});return r}
+  async draw(frame,timestamp,duration){                // → a new frame with the picture on it; the given frame stays open
+    let f=frame,own=null;const {width:W,height:H}=f.visibleRect;
+    if(!['I420','NV12'].includes(f.format)){const q={W,H,par:1,rot:0,matrix:this.info.matrix,range:this.info.range};f=own=(this.fitter?.W===W&&this.fitter.H===H?this.fitter:this.fitter=new FrameFitter({par:1,rot:0},q,'contain')).convert(f,timestamp,duration)}
+    try{const d=new Uint8Array(f.allocationSize()),layout=await f.copyTo(d),r=this.raster(W,H),{x0,y0,n,m,cw,ch,Y,A,U,V,C}=r,[ly,lu,lv]=layout;
+      for(let y=0,k=0;y<m;y++)for(let x=0,o=ly.offset+(y+y0)*ly.stride+x0;x<n;x++,k++,o++)if(A[k]<1)d[o]=d[o]*A[k]+Y[k]+.5;
+      const two=lv?1:2;for(let y=0,k=0;y<ch;y++)for(let x=0,o=lu.offset+(y+y0/2)*lu.stride+x0/2*two,q=lv?lv.offset+(y+y0/2)*lv.stride+x0/2:o+1;x<cw;x++,k++,o+=two,q+=two)if(C[k]<1){d[o]=d[o]*C[k]+U[k]+.5;d[q]=d[q]*C[k]+V[k]+.5}
+      return new VideoFrame(d,{format:f.format,codedWidth:W,codedHeight:H,layout,timestamp,duration,colorSpace:f.colorSpace,transfer:[d.buffer]})
+    }finally{own?.close()}}
+}
 /* Brings decoded pictures from the graphics card into memory, several on their way at once, so nobody waits for a single one.
    A shader packs each picture as NV12 (BT.709, limited range) into an RGBA target, four bytes per pixel. */
 class Grabber{
@@ -476,7 +506,7 @@ function partShape(m,level='facebook'){
   return {v,rate,fps,sound:L.sound,bitrate:L.share?Math.max(px*L.floor,Math.min(px*L.density,src.bitrate*L.share)):Math.min(8e6,Math.max(px*.05,src.bitrate*(src.avc?1.3:2.2),6e5))}}
 /* Expected bytes for that many seconds; level 'copy' is the lossless cut. */
 function guessSize(m,seconds,level){const a=audioInfo(m);if(level==='copy')return (videoInfo(m).bitrate+(a?a.bitrate:0))/8*seconds;const p=partShape(m,level);return (p.bitrate+(a?p.sound:0))/8*seconds}
-async function planPart(m,r,level='facebook'){
+async function planPart(m,r,level='facebook',stamp){
   const src=videoInfo(m),ms=audioInfo(m),t=src.t;if([src,ms].some(i=>i&&i.count>1))fail('វីដេអូដើមមាន Edit list ស្មុគស្មាញ។ សូម Export វាឡើងវិញជា MP4 ធម្មតាជាមុនសិន។');
   await scan(m);if(!await canDecode('VideoDecoder',videoDecoderConfig(src)))fail(`Browser នេះមិនអាចអានវីដេអូដើម (${src.name}) បានទេ។ សូមសាក Google Chrome ឬ Microsoft Edge ជំនាន់ថ្មី។`);
   const {v,rate,fps,bitrate,sound}=partShape(m,level);
@@ -486,7 +516,7 @@ async function planPart(m,r,level='facebook'){
   await pickDecoder(src,encoder);
   let audio=null,input=null;if(ms){if(!await canDecode('AudioDecoder',audioDecoderConfig(ms)))fail(`Browser នេះមិនអាចអានសំឡេងវីដេអូដើម (${ms.name}) បានទេ។ សូមបម្លែងសំឡេងជា AAC ជាមុនសិន។`);
     input=(await probeAudio(ms)).rate;audio={mode:'full',rate:input===44100?44100:48000,channels:2,bitrate:sound}}
-  return {part:true,full:'part',m,src,v,ms,audio,input,a:{t:{n:0}},points:[],adLen:0,encoder,rate,frames,from,total,first:m.keys[r.a],last:r.b===m.keys.length?t.n:m.keys[r.b],size:(encoder.bitrate+(audio?sound:0))/8*total}}
+  return {part:true,full:'part',stamp:stamp&&new Stamp(stamp,{matrix:v.matrix,range:v.range}),m,src,v,ms,audio,input,a:{t:{n:0}},points:[],adLen:0,encoder,rate,frames,from,total,first:m.keys[r.a],last:r.b===m.keys.length?t.n:m.keys[r.b],size:(encoder.bitrate+(audio?sound:0))/8*total}}
 async function* partVideo(p,sets,signal){
   const {src,v,frames:N}=p,{t}=src,fps=v.fps,us=k=>Math.round(k/fps*1e6),fitter=new FrameFitter(src,v,Math.abs(Math.log((src.rot%180?src.H/src.W/src.par:src.W*src.par/src.H)/(v.W/v.H)))<.03?'cover':'contain');
   const square=Math.abs(src.par-1)<.01;                    // 404:405 pixels and the like count as square: nobody sees it, and the fast way stays open
@@ -505,13 +535,13 @@ async function* partVideo(p,sets,signal){
     Object.assign(last,{b:b>x+1?b:x,end:k,until:pts(x)});pieces.push({a:x,k,since:pts(x)})}
   Object.assign(pieces.at(-1),{b:p.last,end:N,until:Infinity});
   const grabbers=[];
-  async function* frames(s,stop){let held=null,ready=null,k=s.k;const grab=src.grab&&!s.retried?grabbers.pop()||Grabber.make():null;
-    const until=function*(end){for(;k<end;k++){if(!ready){ready=make(held,k);held.close();held=null}yield {frame:new VideoFrame(ready,{timestamp:us(k),duration:us(1)}),key:(k-s.k)%gop===0}}};
+  async function* frames(s,stop){let held=null,ready=null,marked=null,k=s.k;const grab=src.grab&&!s.retried?grabbers.pop()||Grabber.make():null;
+    const until=async function*(end){for(;k<end;k++){if(!ready){ready=make(held,k);held.close();held=null}const show=p.stamp?.at(k/fps);if(show&&!marked)marked=await p.stamp.draw(ready,us(k),us(1));yield {frame:new VideoFrame(show?marked:ready,{timestamp:us(k),duration:us(1)}),key:(k-s.k)%gop===0}}};
     const all=movieFrames(src,s.a,s.b,stop,true);
     try{for await(const {frame,pts} of grab?grab.through(all,stop):all){if(pts<s.since||pts>=s.until){frame.close();continue}
         if(held||ready)try{yield* until(Math.min(s.end,place(pts)))}catch(e){frame.close();throw e}
-        held?.close();ready?.close();ready=null;held=frame}
-      if(held||ready)yield* until(s.end);if(grab)grabbers.push(grab)}finally{held?.close();ready?.close();if(grab&&!grabbers.includes(grab))grab.close()}}
+        held?.close();ready?.close();marked?.close();ready=marked=null;held=frame}
+      if(held||ready)yield* until(s.end);if(grab)grabbers.push(grab)}finally{held?.close();ready?.close();marked?.close();if(grab&&!grabbers.includes(grab))grab.close()}}
   const own=new AbortController(),stop=own.signal,cancel=()=>own.abort();signal?.addEventListener('abort',cancel);if(signal?.aborted)cancel();
   let width=(navigator.hardwareConcurrency||2)>=4?2:1,running=0,next=0,now=0,n=0;
   const work=async s=>{running++;s.out=new Mailbox();
@@ -525,6 +555,38 @@ async function* partVideo(p,sets,signal){
       n+=k;pieces[now]=null}
   }finally{signal?.removeEventListener('abort',cancel);own.abort();grabbers.forEach(g=>g.close())}
   if(n!==N)fail('ការបម្លែងវីដេអូមិនពេញលេញ។ សូមព្យាយាមម្តងទៀត។')}
+/* ───────────── a picture over a part that is otherwise copied ───────────── */
+/* '' when only the groups of pictures under the stamp need converting, otherwise why the whole part must be converted. */
+async function stampWhole(m){const v=videoInfo(m),varied=(await scan(m))?.list?.length>1;
+  return !v.avc||v.fourcc!=='avc1'||!v.sps||v.depth!==8||v.sps.chroma!==1?'codec':varied||v.count>1?'mixed':''}
+/* About how much of these parts has to be converted, 0..1. */
+function stampShare(m,ranges,stamp){let part=0,all=0;const s=new Stamp(stamp,{});for(const r of ranges){all+=r.end-r.start;let done=0;
+    for(const [a,b] of s.windows(r.end-r.start)){const i=Math.max(r.a,lower(m.keytimes,r.start+a+1e-3)-1),j=Math.min(r.b,lower(m.keytimes,r.start+b-1e-3)),from=Math.max(done,boundary(m,i)),to=boundary(m,j);if(to>from){part+=to-from;done=to}}}
+  return all?Math.min(1,part/all):0}
+/* Converts just those groups. Returns the movie with its index pointing at the new pictures, and the new pictures themselves in `extra`,
+   which count as bytes from file.size+16 on: cutMP4 then copies old and new alike. */
+async function stampCopy(m,r,o,{signal,onProgress}={}){
+  const v=videoInfo(m),{t}=v,stamp=new Stamp(o,v),start=m.keytimes[r.a],sec=p=>(p-t.origin)/t.scale-start,at=k=>k<m.keys.length?m.keys[k]:t.n;
+  const blocked=()=>fail('មិនអាចដាក់រូបភាពក្នុងវីដេអូនេះដោយរក្សាគុណភាពដើមបានទេ។ សូមជ្រើស «សម្រាប់ Facebook» ក្នុងបញ្ជីប្រភេទឯកសារ។');
+  const groups=[];for(const [a,b] of stamp.windows(r.end-r.start)){
+    let i=Math.max(r.a,lower(m.keytimes,start+a+1e-3)-1),j=Math.min(r.b,lower(m.keytimes,start+b-1e-3));if(j<=i)j=i+1;
+    while(!await startsIDR(v,at(i))){if(i<=r.a)blocked();i--}
+    while(j<r.b&&!await startsIDR(v,at(j)))j++;
+    const g=groups.at(-1);if(g&&at(i)<g.c){g.c=Math.max(g.c,at(j));continue}groups.push({b:at(i),c:at(j)})}
+  if(!groups.length)return {movie:m,extra:null};
+  const encoder=await videoEncoderConfig(v.W,v.H,v.fps,bitrateFor(v,{fps:0},null));if(!encoder||!await canDecode('VideoDecoder',videoDecoderConfig(v)))blocked();await pickDecoder(v,encoder);
+  const own=new AbortController(),cancel=()=>own.abort();signal?.addEventListener('abort',cancel);if(signal?.aborted)cancel();
+  const sets=new ParamSets(v.avc),t2={...t,sizes:t.sizes.slice(),ct:t.ct.slice(),offs:t.offs.slice(),sets:null},total=groups.reduce((n,g)=>n+g.c-g.b,0),keys=new Set(t.keys||[]);let done=0,next=0;
+  const convert=async g=>{const pts=[],data=[];g.size=0;
+    async function* frames(){for await(const {frame,pts:x} of movieFrames(v,g.b,g.c,own.signal)){const key=!t.keys||keys.has(g.b+pts.length);pts.push(x);if(!stamp.at(sec(x))){yield {frame,key};continue}
+        let f;try{f=await stamp.draw(frame,frame.timestamp,frame.duration||undefined)}finally{frame.close()}yield {frame:f,key}}}
+    let i=g.b;for await(const e of encodeVideo(encoder,frames(),own.signal)){const s=encodedSample(sets,v,e);if(i>=g.c||(!t.keys||keys.has(i))&&!s.key)blocked();data.push(s.data);t2.sizes[i]=s.size;t2.offs[i]=g.size;t2.ct[i]=pts[i-g.b]-t.dts[i];g.size+=s.size;i++;onProgress?.(++done/total)}
+    if(i!==g.c)blocked();g.blob=new Blob(data)};
+  const lane=async()=>{while(next<groups.length)await convert(groups[next++])};
+  try{const lanes=Array.from({length:(navigator.hardwareConcurrency||2)>=4?2:1},lane);try{await Promise.all(lanes)}catch(e){cancel();await Promise.allSettled(lanes);check(signal);throw e}}finally{signal?.removeEventListener('abort',cancel)}
+  let base=m.file.size+16;for(const g of groups){for(let i=g.b;i<g.c;i++)t2.offs[i]+=base;base+=g.size}
+  const e=sampleEntry(t),whole=e.body.subarray(0,78);t2.stsd={...t.stsd,raw:full('stsd',0,pack(1),box(e.type,whole,sets.avcC(),...e.kids.filter(k=>k.type!=='avcC').map(k=>k.raw)))};
+  return {movie:{...m,video:t2,tracks:m.tracks.map(x=>x===t?t2:x),vinfo:null},extra:new Blob(groups.map(g=>g.blob))}}
 async function* partAudio(p,signal){
   const {audio,input,ms}=p,{rate}=audio,blocks=Math.ceil(p.total*rate/BLOCK);
   async function* pcm(){let left=blocks+2,buf=new Float32Array(BLOCK*2),fill=0;const rs=rate===input?null:new Resampler(input,rate,2),src=moviePcm({ms,audio:{mode:'full',rate:input,channels:2}},Math.round(p.from*input),signal);
@@ -751,5 +813,5 @@ function ascFor(rate,ch){const i=RATES.indexOf(rate);return new Uint8Array([2<<3
 async function support(){return {
   save:'showSaveFilePicker' in window,encode:!!await videoEncoderConfig(1280,720,30,4e6),decode:await canDecode('VideoDecoder',{codec:'avc1.640028'}),
   audio:await canDecode('AudioDecoder',{codec:'mp4a.40.2',sampleRate:48000,numberOfChannels:2})}}
-return {plan,planPart,guessSize,scan,run,support,DiskSink,BlobSink,UserError,videoInfo,audioInfo,_test:{parseSPS,parseAvcC,rewriteSlice,ParamSets}}
+return {plan,planPart,Stamp,stampWhole,stampShare,stampCopy,guessSize,scan,run,support,DiskSink,BlobSink,UserError,videoInfo,audioInfo,_test:{parseSPS,parseAvcC,rewriteSlice,ParamSets}}
 })();

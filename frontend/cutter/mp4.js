@@ -84,7 +84,7 @@ function splitRanges(m,minutes){let list=[],step=minutes*60,last=0,strict=step>=
 const setsAt=(t,i)=>t.sets?.list.findLast(x=>x.i<=i);
 function makePlan(m,r){let plan=[];for(let t of m.tracks){let a,b;if(t===m.video){a=m.keys[r.a];b=r.b===m.keys.length?t.n:m.keys[r.b]}else{let start=t.origin+r.start*t.scale,end=t.origin+r.end*t.scale;a=Math.max(0,lower(t.dts,start)-1);if(t.dts[a+1]<=start)a++;b=Math.min(t.n,lower(t.dts,end))}if(b<=a||a>=t.n)continue;
 let samples=[],bytes=0,base=t.dts[a],minPts=Infinity,maxPts=-Infinity;
-for(let i=a;i<b;i++){let p=t.dts[i]-base+t.ct[i];minPts=Math.min(minPts,p);maxPts=Math.max(maxPts,p+t.dur[i]);let o=t.offs[i],s=t.sizes[i];if(o+s>m.file.size)throw Error('Invalid sample offset');if(samples.length&&samples.at(-1)[1]===o)samples.at(-1)[1]=o+s;else samples.push([o,o+s]);bytes+=s}
+for(let i=a;i<b;i++){let p=t.dts[i]-base+t.ct[i];minPts=Math.min(minPts,p);maxPts=Math.max(maxPts,p+t.dur[i]);let o=t.offs[i],s=t.sizes[i];if(o+s>(m.end||m.file.size))throw Error('Invalid sample offset');if(samples.length&&samples.at(-1)[1]===o)samples.at(-1)[1]=o+s;else samples.push([o,o+s]);bytes+=s}
 let edit=t===m.video?Math.max(0,minPts):Math.max(0,t.origin+r.start*t.scale-base);let playTicks=Math.max(1,Math.min(maxPts-edit,(r.end-r.start)*t.scale));let movieTicks=Math.round(playTicks/t.scale*outScale(m));
 plan.push({t,a,b,samples,bytes,mediaDuration:t.dts[b]-base,edit:Math.round(edit),movieTicks})}return plan}
 /* Lays the parts out like a normal MP4: about one second of picture, then the same second of sound, and so on.

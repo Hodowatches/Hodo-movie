@@ -25,6 +25,11 @@ select:focus-visible{outline:2px solid #7ef5d9;outline-offset:3px}select:disable
 #planMethod{margin-bottom:12px}
 @media(max-width:800px){.plan-row{font-size:13px}}
 
+/* Picture ad */
+#stampBox{margin-bottom:12px}#stampView{position:absolute;z-index:1;pointer-events:none}.ad-meta .grow{flex:1}#stampThumb{width:44px;height:44px;object-fit:contain;border-radius:7px;background:repeating-conic-gradient(#2a344a 0 25%,#1a2236 0 50%) 0 0/14px 14px}#stampThumb[hidden]{display:none}
+.screen>video{position:absolute;inset:0;max-height:none}#stampInfo{white-space:normal}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:10px}#stampOptions input[type=range]{width:100%}
+
 /* Inside AI Movie Studio (class set by studio.js): the studio already shows a header */
 @font-face{font-family:"Kantumruy Pro";src:url("../fonts/KantumruyPro-Regular.ttf") format("truetype");font-weight:400;font-display:swap}
 @font-face{font-family:"Kantumruy Pro";src:url("../fonts/KantumruyPro-Bold.ttf") format("truetype");font-weight:700;font-display:swap}
