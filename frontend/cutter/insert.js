@@ -322,33 +322,85 @@ function toI420(p,W,H,matrix,full){
       out[o]=yr*r0+yg*g0+yb*b0+yh>>16;out[o+1]=yr*r1+yg*g1+yb*b1+yh>>16;out[q]=yr*r2+yg*g2+yb*b2+yh>>16;out[q+1]=yr*r3+yg*g3+yb*b3+yh>>16;
       const r=r0+r1+r2+r3,g=g0+g1+g2+g3,b=b0+b1+b2+b3;out[U+c]=ur*r+ug*g+ub*b+ch>>16;out[V+c]=vr*r+vg*g+vb*b+ch>>16}}
   return out}
-/* A picture laid over the movie: {image, every, show, width, place}. It appears at every multiple of `every` seconds of the finished
-   part and stays for `show` seconds; width is a share of the picture's width, place is [x, y] from 0 (left, top) to 1.
+/* A short WebM film with a clear background (VP8 or VP9, the coverage in a second stream next to each picture), made to lie over the
+   movie like a picture. WebCodecs has no such films, so both streams are read here and decoded side by side.
+   `width` and `height` are those of the part that is ever covered, at x, y in the film's own frame of fullW by fullH. */
+class MovingAd{
+  static async open(file){
+    if(file.size>300*MB)fail('វីដេអូផ្សាយពាណិជ្ជកម្មនេះធំពេក។');const ad=new MovingAd();ad.moving=true;ad.kept=new Map();ad.read(new Uint8Array(await file.arrayBuffer()));
+    if(!ad.list.length)fail('ឯកសារ WebM នេះខូច ឬមិនត្រូវបានគាំទ្រ។');if(ad.list.some(x=>!x.alpha))fail('វីដេអូ WebM នេះគ្មានផ្ទៃថ្លាទេ ដូច្នេះវានឹងបាំងរឿង។ សូមប្រើ WebM ដែលមានផ្ទៃថ្លា ឬប្រើ «បញ្ចូលវីដេអូ»។');
+    const n=ad.count=ad.list.length,gaps=ad.list.slice(1).map((x,i)=>x.at-ad.list[i].at).sort((a,b)=>a-b),step=gaps.length?(ad.list[n-1].at-ad.list[0].at)/(n-1):1/30;ad.fps=1/step;ad.duration=n*step;
+    if(!(step>0)||gaps[0]<=0||ad.duration>60.5)fail('វីដេអូផ្សាយពាណិជ្ជកម្មលើរឿងត្រូវខ្លីជាង 60 វិនាទី។');
+    let x0=1e9,y0=1e9,x1=0,y1=0;for await(const f of ad.stream('alpha')){const {d,W,H}=f;ad.fullW=W;ad.fullH=H;for(let y=0,o=0;y<H;y++)for(let x=0;x<W;x++,o++)if(d[o]>6){if(x<x0)x0=x;if(x>=x1)x1=x+1;if(y<y0)y0=y;if(y>=y1)y1=y+1}}
+    if(x1<=x0)fail('វីដេអូ WebM នេះថ្លាទាំងអស់។');x0&=~1;y0&=~1;Object.assign(ad,{x:x0,y:y0,width:x1-x0,height:y1-y0});return ad}
+  read(a){                                             // the few Matroska elements that matter
+    const num=(o,keep)=>{let l=1,m=128;while(l<=8&&!(a[o]&m)){l++;m>>=1}if(l>8)throw Error('Invalid WebM');let v=keep?a[o]:a[o]&m-1,open=(a[o]&m-1)===m-1;for(let i=1;i<l;i++){v=v*256+a[o+i];if(a[o+i]!==255)open=false}return [v,l,open]};
+    const int=(o,e)=>{let v=0;for(;o<e;o++)v=v*256+a[o];return v},text=(o,e)=>String.fromCharCode(...a.subarray(o,e)).replace(/\0+$/,'');
+    this.list=[];let scale=1e6,cluster=0,track=null,now={},group=null;const tracks=[];
+    const block=(o,e,alpha)=>{const [t,l]=num(o),at=((a[o+l]<<8|a[o+l+1])<<16>>16);if(!track)track=tracks.find(x=>x.type===1);if(!track||t!==track.number||a[o+l+2]&6)return;this.list.push({at:(cluster+at)*scale/1e9,data:a.subarray(o+l+3,e),alpha})};
+    const walk=(o,end)=>{while(o<end-1){const [id,l]=num(o,true),[size,k,open]=num(o+l),b=o+l+k,e=open?end:Math.min(end,b+size);o=e;
+        if([0x18538067,0x1549A966,0x1654AE6B,0xE0,0x55B0,0x75A1,0xA6].includes(id))walk(b,e);
+        else if(id===0x1F43B675){cluster=0;walk(b,e)}else if(id===0xAE){now={};walk(b,e);tracks.push(now)}
+        else if(id===0xA0){group={};walk(b,e);if(group.block)block(...group.block,group.alpha);group=null}
+        else if(id===0xE7)cluster=int(b,e);else if(id===0x2AD7B1)scale=int(b,e);else if(id===0xD7)now.number=int(b,e);else if(id===0x83)now.type=int(b,e);else if(id===0x86)now.codec=text(b,e);
+        else if(id===0xB0)now.W=int(b,e);else if(id===0xBA)now.H=int(b,e);else if(id===0x55B1)now.matrix=int(b,e);else if(id===0x55B9)now.range=int(b,e)===2?1:0;
+        else if(id===0xA3)block(b,e);else if(id===0xA1&&group)group.block=[b,e];else if(id===0xA5&&group)group.alpha=a.subarray(b,e)}};
+    try{walk(0,a.length)}catch(e){if(!this.list.length)throw e}
+    if(!track||!['V_VP8','V_VP9'].includes(track.codec)){this.list=[];return}this.track=track;this.list.sort((x,y)=>x.at-y.at)}
+  async* stream(which,signal){                         // → {d, W, H, stride…}: the raw planes of every picture, in order
+    const {track,list}=this,vp9=track.codec==='V_VP9',cfg={codec:vp9?'vp09.00.51.08':'vp8',codedWidth:track.W,codedHeight:track.H,hardwareAcceleration:'prefer-software'};
+    if(!await canDecode('VideoDecoder',cfg))delete cfg.hardwareAcceleration;let i=0;
+    async function* chunks(){for(const x of list){const data=x[which];yield {type:(vp9?!(data[0]&12):!(data[0]&1))?'key':'delta',timestamp:Math.round(x.at*1e6),data}}}
+    for await(const f of decode('video',cfg,chunks(),signal)){try{
+        if(f.format!=='I420')fail('ប្រភេទ WebM នេះមិនត្រូវបានគាំទ្រ។');const {width:W,height:H}=f.visibleRect,d=new Uint8Array(W*H*3/2+W+H),cw=W+1>>1,ch=H+1>>1;
+        await f.copyTo(d,{layout:[{offset:0,stride:W},{offset:W*H,stride:cw},{offset:W*H+cw*ch,stride:cw}]});i++;yield {d,W,H,cw,u:W*H,v:W*H+cw*ch,matrix:f.colorSpace?.matrix}}finally{f.close()}}
+    if(i!==this.count)fail('វីដេអូផ្សាយពាណិជ្ជកម្មនេះមិនអាចអានបានទាំងអស់។')}
+  /* Every picture as a canvas of width × height, one after another; the canvas is used again for the next one. */
+  async* pictures(signal){
+    const {x:X,y:Y,width:n,height:m,track}=this,c=new OffscreenCanvas(n,m),g=c.getContext('2d',{willReadFrequently:true}),img=new ImageData(n,m),p=img.data,A=this.stream('alpha',signal);
+    try{for await(const q of this.stream('data',signal)){const al=(await A.next()).value;if(!al)return;const {d,W,cw,u,v}=q;
+        const hd=track.matrix?track.matrix===1:q.matrix?q.matrix==='bt709':q.H>=720,[kr,kb]=hd?[.2126,.0722]:[.299,.114],kg=1-kr-kb,ys=track.range?1:255/219,cs=track.range?1:255/224,yo=track.range?0:16;
+        const rv=2*(1-kr)*cs,bu=2*(1-kb)*cs,gu=-bu*kb/kg,gv=-rv*kr/kg;
+        for(let y=0,i=0;y<m;y++){const o=(y+Y)*W+X,h=(y+Y>>1)*cw;for(let x=0;x<n;x++,i+=4){const a=al.d[o+x];p[i+3]=a;if(!a)continue;const l=(d[o+x]-yo)*ys,k=h+(x+X>>1),U=d[u+k]-128,V=d[v+k]-128;p[i]=l+rv*V;p[i+1]=l+gu*U+gv*V;p[i+2]=l+bu*U}}
+        g.putImageData(img,0,0);yield c}}finally{await A.return()}}
+  close(){this.kept.clear();this.list=[]}
+}
+/* A picture or a MovingAd laid over the movie: {image, every, show, width, place}. It appears at every multiple of `every` seconds of the
+   finished part and stays for `show` seconds; width is a share of the picture's width, place is [x, y] from 0 (left, top) to 1.
    Only the pixels under it change: they are blended in the movie's own YUV, the rest of the frame is copied as it is. */
 class Stamp{
   constructor(o,info){Object.assign(this,{o,info,cache:new Map()})}
-  at(sec){const {every,show}=this.o,k=Math.floor((sec+1e-3)/every);return k>=1&&sec+1e-3-k*every<show}
+  at(sec){const {every,show,image}=this.o,k=Math.floor((sec+1e-3)/every),into=sec+1e-3-k*every;return k<1||into>=show?-1:image?.moving?Math.min(image.count-1,Math.floor(into*image.fps)):0}      // which of its pictures shows, -1: none
   windows(length){const w=[];for(let t=this.o.every;t<length-.05;t+=this.o.every)w.push([t,Math.min(length,t+this.o.show)]);return w}
   static box(o,w,h){                                   // where the picture goes in an upright frame of that size
     const s=Math.min(w*o.width/o.image.width,h/o.image.height),W=o.image.width*s,H=o.image.height*s,gap=Math.min(w,h)*.03,x=Math.min(gap,(w-W)/2),y=Math.min(gap,(h-H)/2);
     return {x:x+(w-W-2*x)*o.place[0],y:y+(h-H-2*y)*o.place[1],w:W,h:H}}
-  raster(W,H){                                         // the picture in the frame's pixels and colours, ready for blending
-    const key=W+'x'+H;let r=this.cache.get(key);if(r)return r;const {rot=0,par=1,matrix,range}=this.info,turned=rot%180,w=turned?H:W*par,h=turned?W*par:H;
-    const c=new OffscreenCanvas(W,H),g=c.getContext('2d',{willReadFrequently:true}),b=Stamp.box(this.o,w,h);g.imageSmoothingQuality='high';
-    g.translate(W/2,H/2);g.scale(1/par,1);g.rotate(-rot*Math.PI/180);g.drawImage(this.o.image,b.x-w/2,b.y-h/2,b.w,b.h);
-    const p=g.getImageData(0,0,W,H).data;let x0=W,y0=H,x1=0,y1=0;for(let y=0,i=3;y<H;y++)for(let x=0;x<W;x++,i+=4)if(p[i]){if(x<x0)x0=x;if(x>=x1)x1=x+1;if(y<y0)y0=y;if(y>=y1)y1=y+1}
-    x0&=~1;y0&=~1;x1=Math.min(W,x1+1&~1);y1=Math.min(H,y1+1&~1);const n=Math.max(0,x1-x0),m=Math.max(0,y1-y0),cw=n>>1,ch=m>>1;
-    const [kr,kb]=matrix===1?[.2126,.0722]:matrix>=9?[.2627,.0593]:[.299,.114],kg=1-kr-kb,ys=range?1:219/255,cs=range?1:224/255,yo=range?0:16;
-    const Y=new Float32Array(n*m),A=new Float32Array(n*m),U=new Float32Array(cw*ch),V=new Float32Array(cw*ch),C=new Float32Array(cw*ch);      // colours already multiplied by the coverage; A and C: what is left of the movie
-    for(let y=0;y<m;y++)for(let x=0;x<n;x++){const i=((y+y0)*W+x+x0)*4,a=p[i+3]/255,l=kr*p[i]+kg*p[i+1]+kb*p[i+2],q=(y>>1)*cw+(x>>1),k=y*n+x;
-      Y[k]=(yo+ys*l)*a;A[k]=1-a;U[q]+=(128+cs*(p[i+2]-l)/(2*(1-kb)))*a/4;V[q]+=(128+cs*(p[i]-l)/(2*(1-kr)))*a/4;C[q]+=(1-a)/4}
-    this.cache.set(key,r={x0,y0,n,m,cw,ch,Y,A,U,V,C});return r}
-  async draw(frame,timestamp,duration){                // → a new frame with the picture on it; the given frame stays open
+  /* The picture in the frame's pixels and colours, ready for blending. The colours are already multiplied by the coverage;
+     A and C say how much of the movie is left (255: all of it). */
+  painter(W,H){
+    const {rot=0,par=1,matrix,range}=this.info,turned=rot%180,w=turned?H:W*par,h=turned?W*par:H,b=Stamp.box(this.o,w,h);
+    const t=new DOMMatrix().translate(W/2,H/2).scale(1/par,1).rotate(-rot),at=[[0,0],[b.w,0],[0,b.h],[b.w,b.h]].map(([x,y])=>t.transformPoint({x:b.x-w/2+x,y:b.y-h/2+y}));
+    const side=(k,max)=>{const v=at.map(p=>p[k]),lo=Math.max(0,Math.floor(Math.min(...v)+1e-6))&~1;return [lo,Math.max(lo,Math.min(max,Math.ceil(Math.max(...v)-1e-6)+1&~1))]},[x0,x1]=side('x',W),[y0,y1]=side('y',H),n=x1-x0,m=y1-y0,cw=n>>1,ch=m>>1;
+    const c=new OffscreenCanvas(Math.max(1,n),Math.max(1,m)),g=c.getContext('2d',{willReadFrequently:true});g.imageSmoothingQuality='high';g.setTransform(new DOMMatrix().translate(-x0,-y0).multiply(t));
+    const [kr,kb]=matrix===1?[.2126,.0722]:matrix>=9?[.2627,.0593]:[.299,.114],kg=1-kr-kb,ys=range?1:219/255,cs=range?1:224/255,yo=range?0:16,cu=cs/(2*(1-kb)),cv=cs/(2*(1-kr));
+    const su=new Float32Array(cw*ch),sv=new Float32Array(cw*ch),sa=new Float32Array(cw*ch);
+    return source=>{
+      g.clearRect(-w,-h,2*w,2*h);g.drawImage(source,b.x-w/2,b.y-h/2,b.w,b.h);const p=g.getImageData(0,0,Math.max(1,n),Math.max(1,m)).data;su.fill(0);sv.fill(0);sa.fill(0);
+      const Y=new Uint8Array(n*m),A=new Uint8Array(n*m).fill(255),U=new Uint8Array(cw*ch),V=new Uint8Array(cw*ch),C=new Uint8Array(cw*ch);
+      for(let y=0,k=0,i=0;y<m;y++)for(let x=0;x<n;x++,k++,i+=4){const a=p[i+3];if(!a)continue;const f=a/255,l=kr*p[i]+kg*p[i+1]+kb*p[i+2],q=(y>>1)*cw+(x>>1);
+        Y[k]=(yo+ys*l)*f+.5;A[k]=255-a;su[q]+=(128+cu*(p[i+2]-l))*f;sv[q]+=(128+cv*(p[i]-l))*f;sa[q]+=a}
+      for(let q=0;q<cw*ch;q++){U[q]=su[q]/4+.5;V[q]=sv[q]/4+.5;C[q]=255-sa[q]/4+.5}
+      return {x0,y0,n,m,cw,ch,Y,A,U,V,C}}}
+  raster(W,H,signal){                                  // → a promise of one entry for each picture
+    const {image,width,place}=this.o,{rot=0,par=1,matrix,range}=this.info,kept=image.kept||this.cache,key=[W,H,rot,par,matrix,range,width,place].join();let r=kept.get(key);if(r)return r;
+    r=(async()=>{const paint=this.painter(W,H);if(!image.moving)return [paint(image)];const all=[];for await(const c of image.pictures(signal))all.push(paint(c));return all})();
+    while(kept.size>1)kept.delete(kept.keys().next().value);kept.set(key,r);r.catch(()=>{if(kept.get(key)===r)kept.delete(key)});return r}
+  async draw(frame,index,timestamp,duration,signal){   // → a new frame with the picture on it; the given frame stays open
     let f=frame,own=null;const {width:W,height:H}=f.visibleRect;
     if(!['I420','NV12'].includes(f.format)){const q={W,H,par:1,rot:0,matrix:this.info.matrix,range:this.info.range};f=own=(this.fitter?.W===W&&this.fitter.H===H?this.fitter:this.fitter=new FrameFitter({par:1,rot:0},q,'contain')).convert(f,timestamp,duration)}
-    try{const d=new Uint8Array(f.allocationSize()),layout=await f.copyTo(d),r=this.raster(W,H),{x0,y0,n,m,cw,ch,Y,A,U,V,C}=r,[ly,lu,lv]=layout;
-      for(let y=0,k=0;y<m;y++)for(let x=0,o=ly.offset+(y+y0)*ly.stride+x0;x<n;x++,k++,o++)if(A[k]<1)d[o]=d[o]*A[k]+Y[k]+.5;
-      const two=lv?1:2;for(let y=0,k=0;y<ch;y++)for(let x=0,o=lu.offset+(y+y0/2)*lu.stride+x0/2*two,q=lv?lv.offset+(y+y0/2)*lv.stride+x0/2:o+1;x<cw;x++,k++,o+=two,q+=two)if(C[k]<1){d[o]=d[o]*C[k]+U[k]+.5;d[q]=d[q]*C[k]+V[k]+.5}
+    try{const list=await this.raster(W,H,signal),{x0,y0,n,m,cw,ch,Y,A,U,V,C}=list[Math.min(index,list.length-1)],d=new Uint8ClampedArray(f.allocationSize()),layout=await f.copyTo(d),[ly,lu,lv]=layout;
+      for(let y=0,k=0;y<m;y++)for(let x=0,o=ly.offset+(y+y0)*ly.stride+x0;x<n;x++,k++,o++)if(A[k]<255)d[o]=((d[o]*A[k]+127)/255|0)+Y[k];
+      const two=lv?1:2;for(let y=0,k=0;y<ch;y++)for(let x=0,o=lu.offset+(y+y0/2)*lu.stride+x0/2*two,q=lv?lv.offset+(y+y0/2)*lv.stride+x0/2:o+1;x<cw;x++,k++,o+=two,q+=two)if(C[k]<255){d[o]=((d[o]*C[k]+127)/255|0)+U[k];d[q]=((d[q]*C[k]+127)/255|0)+V[k]}
       return new VideoFrame(d,{format:f.format,codedWidth:W,codedHeight:H,layout,timestamp,duration,colorSpace:f.colorSpace,transfer:[d.buffer]})
     }finally{own?.close()}}
 }
@@ -535,12 +587,12 @@ async function* partVideo(p,sets,signal){
     Object.assign(last,{b:b>x+1?b:x,end:k,until:pts(x)});pieces.push({a:x,k,since:pts(x)})}
   Object.assign(pieces.at(-1),{b:p.last,end:N,until:Infinity});
   const grabbers=[];
-  async function* frames(s,stop){let held=null,ready=null,marked=null,k=s.k;const grab=src.grab&&!s.retried?grabbers.pop()||Grabber.make():null;
-    const until=async function*(end){for(;k<end;k++){if(!ready){ready=make(held,k);held.close();held=null}const show=p.stamp?.at(k/fps);if(show&&!marked)marked=await p.stamp.draw(ready,us(k),us(1));yield {frame:new VideoFrame(show?marked:ready,{timestamp:us(k),duration:us(1)}),key:(k-s.k)%gop===0}}};
+  async function* frames(s,stop){let held=null,ready=null,marked=null,drawn=-1,k=s.k;const grab=src.grab&&!s.retried?grabbers.pop()||Grabber.make():null;
+    const until=async function*(end){for(;k<end;k++){if(!ready){ready=make(held,k);held.close();held=null}const show=p.stamp?p.stamp.at(k/fps):-1;if(show>=0&&show!==drawn){marked?.close();marked=null;marked=await p.stamp.draw(ready,show,us(k),us(1),stop);drawn=show}yield {frame:new VideoFrame(show>=0?marked:ready,{timestamp:us(k),duration:us(1)}),key:(k-s.k)%gop===0}}};
     const all=movieFrames(src,s.a,s.b,stop,true);
     try{for await(const {frame,pts} of grab?grab.through(all,stop):all){if(pts<s.since||pts>=s.until){frame.close();continue}
         if(held||ready)try{yield* until(Math.min(s.end,place(pts)))}catch(e){frame.close();throw e}
-        held?.close();ready?.close();marked?.close();ready=marked=null;held=frame}
+        held?.close();ready?.close();marked?.close();ready=marked=null;drawn=-1;held=frame}
       if(held||ready)yield* until(s.end);if(grab)grabbers.push(grab)}finally{held?.close();ready?.close();marked?.close();if(grab&&!grabbers.includes(grab))grab.close()}}
   const own=new AbortController(),stop=own.signal,cancel=()=>own.abort();signal?.addEventListener('abort',cancel);if(signal?.aborted)cancel();
   let width=(navigator.hardwareConcurrency||2)>=4?2:1,running=0,next=0,now=0,n=0;
@@ -578,8 +630,8 @@ async function stampCopy(m,r,o,{signal,onProgress}={}){
   const own=new AbortController(),cancel=()=>own.abort();signal?.addEventListener('abort',cancel);if(signal?.aborted)cancel();
   const sets=new ParamSets(v.avc),t2={...t,sizes:t.sizes.slice(),ct:t.ct.slice(),offs:t.offs.slice(),sets:null},total=groups.reduce((n,g)=>n+g.c-g.b,0),keys=new Set(t.keys||[]);let done=0,next=0;
   const convert=async g=>{const pts=[],data=[];g.size=0;
-    async function* frames(){for await(const {frame,pts:x} of movieFrames(v,g.b,g.c,own.signal)){const key=!t.keys||keys.has(g.b+pts.length);pts.push(x);if(!stamp.at(sec(x))){yield {frame,key};continue}
-        let f;try{f=await stamp.draw(frame,frame.timestamp,frame.duration||undefined)}finally{frame.close()}yield {frame:f,key}}}
+    async function* frames(){for await(const {frame,pts:x} of movieFrames(v,g.b,g.c,own.signal)){const key=!t.keys||keys.has(g.b+pts.length);pts.push(x);const show=stamp.at(sec(x));if(show<0){yield {frame,key};continue}
+        let f;try{f=await stamp.draw(frame,show,frame.timestamp,frame.duration||undefined,own.signal)}finally{frame.close()}yield {frame:f,key}}}
     let i=g.b;for await(const e of encodeVideo(encoder,frames(),own.signal)){const s=encodedSample(sets,v,e);if(i>=g.c||(!t.keys||keys.has(i))&&!s.key)blocked();data.push(s.data);t2.sizes[i]=s.size;t2.offs[i]=g.size;t2.ct[i]=pts[i-g.b]-t.dts[i];g.size+=s.size;i++;onProgress?.(++done/total)}
     if(i!==g.c)blocked();g.blob=new Blob(data)};
   const lane=async()=>{while(next<groups.length)await convert(groups[next++])};
@@ -813,5 +865,5 @@ function ascFor(rate,ch){const i=RATES.indexOf(rate);return new Uint8Array([2<<3
 async function support(){return {
   save:'showSaveFilePicker' in window,encode:!!await videoEncoderConfig(1280,720,30,4e6),decode:await canDecode('VideoDecoder',{codec:'avc1.640028'}),
   audio:await canDecode('AudioDecoder',{codec:'mp4a.40.2',sampleRate:48000,numberOfChannels:2})}}
-return {plan,planPart,Stamp,stampWhole,stampShare,stampCopy,guessSize,scan,run,support,DiskSink,BlobSink,UserError,videoInfo,audioInfo,_test:{parseSPS,parseAvcC,rewriteSlice,ParamSets}}
+return {plan,planPart,Stamp,MovingAd,stampWhole,stampShare,stampCopy,guessSize,scan,run,support,DiskSink,BlobSink,UserError,videoInfo,audioInfo,_test:{parseSPS,parseAvcC,rewriteSlice,ParamSets}}
 })();
